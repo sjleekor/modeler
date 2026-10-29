@@ -253,7 +253,7 @@ def test_customer_c_a2_long_form_and_total():
     kinds = {x["name_raw"]: x["row_kind"] for x in rows}
     assert kinds == {"A사": "item", "B사": "item", "합계": "total"}
     assert all(
-        x["parser_version"] == "disclosure_bizinterp_1.1.0" and x["source"] == "note_consol"
+        x["parser_version"] == "disclosure_bizinterp_1.1.1" and x["source"] == "note_consol"
         for x in rows
     )
     assert all(x["available_from"] == "2025-03-11" for x in rows)
@@ -1067,5 +1067,101 @@ def test_unit_from_value_column_header():
     assert run("sales", c3)[1][0]["unit_src"] == "p_before"
 
 
+# ---------------------------------------------------------------- 1.1.1
+
+
+@pytest.mark.parametrize(
+    "texts,expected",
+    [
+        (["플랜트 장비, 중장비"], False),
+        (["Camp 자재, 플랜트 장비, 중장비, 토목/건축 자재 등"], False),
+        (["7월-8월에 판매비중도가 높으며 삼계탕용"], False),
+        (["총매출 대비 비율(%)"], True),
+        (["비율(A/B)"], True),
+        (["비 율(a/b)"], True),
+        (["매출액 비중"], True),
+        (["거래처 (A)", "비 중"], True),
+        (["수산물 가공", "횟감용참치", "비율"], True),
+        (["제품", "수출"], False),
+    ],
+)
+def test_ratio_label_is_per_cell(texts, expected):
+    assert bi.is_ratio_label(texts) is expected
+
+
+def test_segment_label_with_joined_letters_stays_item():
+    cells = mk(
+        ["구분", "매출액|2024년", "매출액|2023년"],
+        [["플랜트 장비, 중장비", "100", "90"], ["합계", "100", "90"]],
+    )
+    _, rows = run("sales", cells)
+    assert {x["row_kind"] for x in rows if x["row_idx"] == 1} == {"item"}
+    assert rows[0]["amount_num"] == 100.0 and rows[0]["ratio_raw"] is None
+
+
+def test_total_row_with_ratio_label_keeps_amount_unless_percent():
+    cells = mk(
+        ["구분", "매출액|2024년", "매출액|2023년"],
+        [["제품", "100", "90"], ["합계 비중", "100", "90"], ["총합계", "100%", "100%"]],
+    )
+    _, rows = run("sales", cells)
+    r2 = [x for x in rows if x["row_idx"] == 2]
+    # 라벨이 비율이어도 ``합계``류가 아닌 라벨 + 금액이면 비율 행이다(item): 금액 칸을 비율로 옮긴다
+    assert {x["row_kind"] for x in r2} == {"ratio"}
+    r3 = [x for x in rows if x["row_idx"] == 3]
+    assert {x["row_kind"] for x in r3} == {"total"}
+    assert all(x["amount_num"] is None and x["ratio_pct"] == 100.0 for x in r3)
+    # 합계류 라벨이 비율 낱말로 끝나도 금액이 ``%``가 아니면 금액으로 둔다
+    cells2 = mk(
+        ["구분", "매출액|2024년", "매출액|2023년"],
+        [["제품", "100", "90"], ["소계 구성비", "100", "90"], ["총 계", "100", "90"]],
+    )
+    _, rows2 = run("sales", cells2)
+    assert {x["row_kind"] for x in rows2 if x["row_idx"] == 3} == {"total"}
+    assert [x["amount_num"] for x in rows2 if x["row_idx"] == 3] == [100.0, 90.0]
+    # 합계 칸 + 비중 칸이 함께 있는 행(종류 유지): 금액이 ``%``가 아니면 금액으로 둔다
+    cells3 = mk(
+        ["구분", "세부", "매출액|2024년", "매출액|2023년"],
+        [
+            ["제품", "가", "100", "90"],
+            ["합계", "비중", "100", "90"],
+            ["합계", "비율", "50%", "40%"],
+        ],
+    )
+    _, rows3 = run("sales", cells3)
+    a3 = [x for x in rows3 if x["row_idx"] == 2]
+    assert {x["row_kind"] for x in a3} == {"total"} and a3[0]["amount_num"] == 100.0
+    b3 = [x for x in rows3 if x["row_idx"] == 3]
+    assert all(x["amount_num"] is None and x["ratio_pct"] in (50.0, 40.0) for x in b3)
+
+
+def test_orderbook_summary_word_in_date_column_gives_row_kind():
+    cells = _order_cells(
+        ["품목", "완공예정일"],
+        [["A", "2024-05-30", "100", "40", "60"], ["B", "소 계", "100", "40", "60"]],
+    )
+    a, rows = run("orders", cells)
+    r = [x for x in rows if x["item_raw"] == "B"][0]
+    assert r["row_kind"] == "subtotal"
+    assert r["due_date_raw"] == "소 계" and r["due_date"] is None
+    assert [x for x in rows if x["item_raw"] == "A"][0]["row_kind"] == "item"
+
+
+def test_orderbook_value_rowspan_own_value_row_unchanged():
+    # 값이 있는 행은 다른 칸이 위에서 덮여도 자기 값 칸의 rowspan 그대로(1.0.x와 같음)
+    cells = _order_cells(
+        ["품목"],
+        [[("A", 1, 1), ("100", 2, 1), ("40", 2, 1), ("60", 2, 1)], ["B"]],
+    )
+    _, rows = run("orders", cells)
+    assert rows[0]["value_rowspan"] == 2 and rows[1]["value_rowspan"] == 2
+    cells2 = _order_cells(["품목"], [["A", "100", ("40", 2, 1), "60"], ["B", "7", "8"]])
+    _, rows2 = run("orders", cells2)
+    assert [x["value_rowspan"] for x in rows2] == [
+        2,
+        1,
+    ]  # 1.0.x: 자기 값 칸 중 최대(2행: 값 일부가 위에서 덮임)
+
+
 def test_interp_version_bumped():
-    assert bi.INTERP_VERSION == "disclosure_bizinterp_1.1.0"
+    assert bi.INTERP_VERSION == "disclosure_bizinterp_1.1.1"

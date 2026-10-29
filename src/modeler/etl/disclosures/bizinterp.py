@@ -60,6 +60,10 @@ C-A*2 · C-AP*2 · O-QA3 · S-AP · S-AP*n · S-AP-in-cell. C-A(45행)·O-A3(57�
 문서 단위 상태·승격 대상은 ``PASSED``만 쓴다.
 ``JUDGED``는 판정 후보였던 군(표본 추출·``judged`` 열)이다.
 
+1.1.1 (10-29): 비율 라벨을 칸 단위로 판정(``플랜트 장비, 중장비`` 오탐 제거), 합계류 행은
+칸이 실제 ``%``일 때만 비율로 옮김, 수주 날짜 열의 ``소 계``·``합 계``도 ``row_kind`` 판정에 넣음
+(``due_date``에는 날짜로 읽히는 글자만 들어감), ``value_rowspan`` 정의 고정(아래 5).
+
 1.1.0 (2026-10-29, 메인 대조 결함 1~8 수정 — **새 규칙은 아직 검증 전**이다)
 ---------------------------------------------------------------------------
 ``PASSED``는 1.0.x 판정 결과 그대로이고, 1.1.0 규칙의 새 대조 표본·판정이 나오면 바뀐다.
@@ -71,15 +75,17 @@ C-A*2 · C-AP*2 · O-QA3 · S-AP · S-AP*n · S-AP-in-cell. C-A(45행)·O-A3(57�
    (``합 계 > 수 출``이 ``total``인 것과 같다) 판정(#092·#094)도 ``item``을 틀림으로 봤다.
    ``계``로 끝나는 말은 ``기계``·``설계``와 겹치므로 (공백 뒤 두 글자 이상 접두 + ``계``)
    또는 (``부문·매출·제품·상품·부품·사업·용역·서비스`` + ``계``)일 때만 센다.
-2. ``row_kind = 'ratio'`` (새 값): 라벨에 ``비율·비중·구성비``가 들었거나 금액 칸이 전부
+2. ``row_kind = 'ratio'`` (새 값): 라벨 칸이 ``비율·비중·구성비``로 끝나거나 금액 칸이 전부
    ``%``인 행. 숫자는 ``amount_num``·``amount_krw`` 없이 ``ratio_raw``·``ratio_pct``에 둔다.
    값이 전부 ``%``인 열뿐인 고객 표는 ``C-P*n``이다.
 3. ``115,094 ($100,607)``처럼 원 금액 뒤에 외화 금액이 괄호로 붙은 칸은 앞 숫자를
    ``amount_num``으로 읽는다.
 4. 수주 표: ``준공·완공·완료예정`` 머리는 납기, ``품목``·``품명`` 열이 있으면 그 열이
    ``item_raw``이고 다른 앞쪽 글자 열은 ``extra_text_raw``.
-5. 숫자 칸 rowspan: 이어지는 행도 값 NULL로 낸다(``n_src_cells = 0``,
-   ``value_rowspan`` = 원래 rowspan).
+5. 숫자 칸 rowspan: 이어지는 행도 값 NULL로 낸다(``n_src_cells = 0``).
+   ``value_rowspan`` 정의: 그 행 **자신의** 값 칸들의 rowspan(매출·고객은 읽은 단위의 첫 값 칸,
+   수주는 값 칸 중 최대 — 1.0.x와 같다). 자기 값이 없는 이어짐 행은 위에서 이어 온 원래 rowspan.
+   다른 칸이 위에서 덮여도 자기 값이 있는 행의 ``value_rowspan``은 바뀌지 않는다.
 6. ``6~12월``처럼 12개월 미만 기간은 ``period_irregular``.
 7. 분류 경로가 비었거나 ``-``뿐이면 경로 밖의 회사명·지역 칸 글자를 경로로 쓴다.
 8. 단위가 없고 값 열 머리에 ``(천원)``이 있으면 그것을 쓴다(``unit_src = 'col_header'``).
@@ -92,7 +98,7 @@ import re
 import unicodedata
 from datetime import date
 
-INTERP_VERSION = "disclosure_bizinterp_1.1.0"
+INTERP_VERSION = "disclosure_bizinterp_1.1.1"
 
 # ------------------------------------------------------------------ 상수 (결과 전 고정)
 
@@ -260,7 +266,8 @@ _RE_ADJ_COMPOUND = re.compile(
     r"^(내부거래제거|내부거래조정|내부매출제거|내부거래상계|연결조정|연결제거|연결상계)(등|후|및제거)?$"
 )
 _RE_KYE_PREFIX = re.compile(r"(부문|매출액?|제품|상품|부품|사업|용역|서비스)계$")
-_RE_RATIO_LABEL = re.compile(r"비율|비중|구성비")
+_RE_RATIO_END = re.compile(r"(비율|비중|구성비)$")
+_RE_PAREN = re.compile(r"[(（][^()（）]*[)）]")
 
 
 def _compound_kind(raw: str) -> str | None:
@@ -308,8 +315,19 @@ def row_kind_of(texts: list[str]) -> str:
 
 
 def is_ratio_label(texts: list[str]) -> bool:
-    """라벨 칸에 ``비율``·``비중``·``구성비``가 있으면 비율 행이다."""
-    return any(_RE_RATIO_LABEL.search(norm(t)) for t in texts if t)
+    """라벨 **칸** 하나가 ``비율``·``비중``·``구성비``로 끝나면 비율 행이다(1.1.1).
+
+    칸마다 따로 본다(칸끼리·쉼표 사이 글자를 이어 붙이지 않는다). ``(%)``·``(A/B)`` 같은
+    괄호는 뗀다: ``총매출 대비 비율(%)``·``비율(A/B)``·``매출액 비중``은 맞고
+    ``플랜트 장비, 중장비``는 아니다.
+    """
+    for t in texts:
+        if not t:
+            continue
+        c = _RE_PAREN.sub("", clean_text(t)).replace("%", "")
+        if _RE_RATIO_END.search(norm(c)):
+            return True
+    return False
 
 
 # ------------------------------------------------------------------ §2.4 단위
@@ -1388,7 +1406,9 @@ def interp_customer(
         name_t = texts.get(plan["name_col"])
         labels = [texts.get(k, "") for k in text_cols]
         kind = row_kind_of(labels)
-        ratio_row = is_ratio_label(labels) or _row_all_pct(units, rowc)
+        # 비율 행: 금액 칸이 실제로 ``%``이거나, 라벨이 비율이고 ``item``인 행
+        # (합계·소계·조정 행은 칸이 ``%``일 때만 값을 옮긴다)
+        ratio_row = _row_all_pct(units, rowc) or (is_ratio_label(labels) and kind == "item")
         if ratio_row and kind == "item":
             kind = "ratio"
         cov = track.step(ri, rowc)
@@ -1466,7 +1486,9 @@ def interp_segment(
     for ri, rowc, texts in _carry_texts(prof, text_cols):
         labels = [texts.get(k, "") for k in plan["lead"]]
         kind = row_kind_of(labels)
-        ratio_row = is_ratio_label(labels) or _row_all_pct(units, rowc)
+        # 비율 행: 금액 칸이 실제로 ``%``이거나, 라벨이 비율이고 ``item``인 행
+        # (합계·소계·조정 행은 칸이 ``%``일 때만 값을 옮긴다)
+        ratio_row = _row_all_pct(units, rowc) or (is_ratio_label(labels) and kind == "item")
         if ratio_row and kind == "item":
             kind = "ratio"
         cats = [texts.get(k) or None for k in cat_cols]
@@ -1582,16 +1604,15 @@ def interp_orderbook(
             [
                 texts.get(k, "")
                 for k in plan["lead"]
-                if roles[k] in ("item", "orderer", "project", "extra")
+                if roles[k] in ("item", "orderer", "project", "extra", "order_date", "due_date")
             ]
         )
         r = _base_row(meta, prof, (section_key, table_idx), ctx)
         r.update(dict.fromkeys(ORDERBOOK_COLS))
         r.update(row_idx=ri, period_idx=0, row_kind=kind, fiscal_year=ctx["fy0"])
         r["n_src_cells"] = sum(1 for c in vals.values() if c is not None and _cell_text(c))
-        r["value_rowspan"] = max(
-            [(c.get("rowspan") or 1) for c in vals.values() if c is not None] + list(cov.values())
-        )
+        own = [(c.get("rowspan") or 1) for c in vals.values() if c is not None]
+        r["value_rowspan"] = max(own) if own else max(cov.values())
         extras = []
         for k, role in roles.items():
             t = texts.get(k) or None
