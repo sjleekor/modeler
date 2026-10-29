@@ -536,6 +536,10 @@ def run_full(
             "kr_bizrpt_{customer,orderbook,segment_sales}_row.parquet = 메인 대조 판정 합격 군만"
             "(passed==True, diag와 같은 스키마, derived 승격 대상)."
         ),
+        "rules_status": (
+            f"{bi.INTERP_VERSION} 규칙은 새 대조 전(검증 전)이다. PASSED·verdict_date는 1.0.x의 옛 판정이고, "
+            "kr_bizrpt_*_row.parquet(passed==True)는 이 버전에서 derived 승격 대상이 아니다."
+        ),
         "verdict_date": VERDICT_DATE,
         "passed_groups": sorted(f"{t}:{a}" for t, a in bi.PASSED),
         "judged_not_passed_groups": sorted(f"{t}:{a}" for t, a in bi.JUDGED - bi.PASSED),
