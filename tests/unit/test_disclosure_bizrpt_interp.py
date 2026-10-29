@@ -253,7 +253,7 @@ def test_customer_c_a2_long_form_and_total():
     kinds = {x["name_raw"]: x["row_kind"] for x in rows}
     assert kinds == {"A사": "item", "B사": "item", "합계": "total"}
     assert all(
-        x["parser_version"] == "disclosure_bizinterp_1.0.0" and x["source"] == "note_consol"
+        x["parser_version"] == "disclosure_bizinterp_1.1.0" and x["source"] == "note_consol"
         for x in rows
     )
     assert all(x["available_from"] == "2025-03-11" for x in rows)
@@ -519,13 +519,17 @@ def test_segment_ap_in_cell():
 
 
 def test_segment_numeric_rowspan_only_first_row():
-    # 한 값이 두 품목 행에 걸침 — 값은 첫 행에만, 둘째 행은 값 칸이 없어 행을 만들지 않는다
+    # 한 값이 두 품목 행에 걸침 — 값은 첫 행에만, 둘째 행은 값 NULL로 낸다(1.1.0, §2.1)
     cells = mk(
         ["구분", "품목", "매출액", "비율"],
         [["전문의약품", ("A약", 1, 1), ("100", 2, 1), ("50%", 2, 1)], ["B약"]],
     )
     a, rows = run("sales", cells)
-    assert len(rows) == 1 and rows[0]["value_rowspan"] == 2 and rows[0]["amount_num"] == 100.0
+    assert len(rows) == 2
+    assert rows[0]["value_rowspan"] == 2 and rows[0]["amount_num"] == 100.0
+    assert rows[1]["value_rowspan"] == 2 and rows[1]["n_src_cells"] == 0
+    assert rows[1]["amount_num"] is None and rows[1]["amount_raw"] is None
+    assert rows[1]["ratio_pct"] is None and rows[1]["cat_path_raw"].endswith("B약")
 
 
 def test_segment_adjust_row_flag_and_desc_columns():
@@ -823,3 +827,245 @@ def bi_build_sections():
     from modeler.etl.disclosures.biz_interp_build import SECTIONS
 
     return SECTIONS
+
+
+# ---------------------------------------------------------------- 1.1.0 수정 (메인 대조 결함 1~8)
+
+
+@pytest.mark.parametrize(
+    "texts,kind",
+    [
+        (["수출합계"], "total"),
+        (["서비스매출 합계"], "total"),
+        (["기타매출 합계"], "total"),
+        (["광고 서비스업 총합계"], "total"),
+        (["매출총계"], "total"),
+        (["매 출 총 계"], "total"),
+        (["단순합계"], "total"),
+        (["연결 합계"], "total"),
+        (["순매출액"], "total"),
+        (["총매출액"], "total"),
+        (["패션부문 계"], "subtotal"),
+        (["자동차 부품 계"], "subtotal"),
+        (["제품매출 계"], "subtotal"),
+        (["용역매출 소계"], "subtotal"),
+        (["내부거래 제거 등"], "adjust"),
+        (["기계"], "item"),
+        (["설계"], "item"),
+        (["회계"], "item"),
+        (["체계"], "item"),
+        (["단계"], "item"),
+        (["정밀 기계"], "item"),
+        (["기 계"], "item"),
+        (["설 계"], "item"),
+        (["시스템 설계"], "item"),
+        # 그룹 머리로 이어진 복합 합계·소계는 그 아래 행(``내 수``)도 합계 그룹의 일부다
+        (["기타매출 소계", "내 수"], "subtotal"),
+        (["기타매출 소계", "소 계"], "subtotal"),
+        (["패션부문 계", "수 출"], "subtotal"),
+        (["수출합계", "-"], "total"),
+        (["연 결 조 정", "", "-"], "adjust"),
+    ],
+)
+def test_row_kind_compound_sum_labels(texts, kind):
+    assert bi.row_kind_of(texts) == kind
+
+
+def test_segment_ratio_row_is_not_amount():
+    cells = mk(
+        ["구분", "매출액|2024년", "매출액|2023년"],
+        [["제품", "100", "90"], ["총매출 대비 비율(%)", "49.4%", "50%"], ["비중", "10", "20"]],
+    )
+    a, rows = run("sales", cells)
+    rat = [x for x in rows if x["row_kind"] == "ratio"]
+    assert len(rat) == 4
+    for x in rat:
+        assert x["amount_num"] is None and x["amount_krw"] is None
+        assert x["ratio_raw"] is not None and x["ratio_pct"] is not None
+    pct = [x for x in rat if x["row_idx"] == 2 and x["period_idx"] == 0][0]
+    assert pct["ratio_pct"] == 49.4 and pct["ratio_raw"] == "49.4%"
+    item = [x for x in rows if x["row_kind"] == "item"]
+    assert len(item) == 2 and item[0]["amount_krw"] == 100_000.0
+
+
+def test_segment_row_all_percent_cells_is_ratio_without_label():
+    cells = mk(
+        ["구분", "매출액|2024년", "매출액|2023년"],
+        [["제품", "100", "90"], ["기타", "5%", "6%"]],
+    )
+    a, rows = run("sales", cells)
+    assert {x["row_kind"] for x in rows if x["cat_path_raw"] == "기타"} == {"ratio"}
+
+
+def test_customer_all_percent_columns_is_c_p_n():
+    cells = mk(
+        ["고객", "당기", "전기"],
+        [["A사", "30%", "20%"], ["B사", "70%", "80%"]],
+        "(단위 : %)",
+    )
+    a, rows = run("major_customer_note_consol", cells)
+    assert a["adapter"] == "C-P*n" and not a["judged"]
+    assert len(rows) == 4
+    assert all(x["amount_num"] is None and x["ratio_pct"] is not None for x in rows)
+    # 금액 열은 그대로 C-A*2
+    cells2 = mk(["고객", "당기", "전기"], [["A사", "300", "200"], ["B사", "700", "800"]])
+    assert bi.assign_table("major_customer_note_consol", cells2)["adapter"] == "C-A*2"
+
+
+def test_customer_ratio_label_row():
+    cells = mk(
+        ["고객", "당기", "전기"],
+        [["A사", "300", "200"], ["총매출 대비 비율(%)", "12.5%", "10%"]],
+    )
+    a, rows = run("major_customer_note_consol", cells)
+    r = [x for x in rows if x["row_kind"] == "ratio"]
+    assert len(r) == 2 and all(x["amount_num"] is None and x["amount_krw"] is None for x in r)
+
+
+def test_amount_with_fx_parenthetical():
+    cells = mk(
+        ["구분", "매출액|2024년", "매출액|2023년"],
+        [
+            ["수출", "115,094 ($100,607)", "172,112($143,135)"],
+            ["내수", "1,000", "2,000"],
+            ["기타", "10 (USD 5)", "7 (US$ 3)"],
+            ["서비스", "5", "6"],
+            ["상품", "7", "8"],
+        ],
+    )
+    a, rows = run("sales", cells)
+    assert a["adapter"] == "S-A*n"
+    ex = [x for x in rows if x["row_idx"] == 1]
+    assert [x["amount_num"] for x in ex] == [115094.0, 172112.0]
+    assert ex[0]["amount_raw"] == "115,094 ($100,607)"
+    assert ex[0]["amount_krw"] == 115_094_000.0
+    assert [x["amount_num"] for x in rows if x["row_idx"] == 3] == [10.0, 7.0]
+    # 단위가 conflict이면 krw는 NULL
+    cells2 = mk(
+        ["구분", "매출액|2024년", "매출액|2023년"],
+        [["수출", "115,094 ($100,607)", "1"], ["내수", "1", "2"]],
+        "(단위 : 천원, 천달러)",
+    )
+    _, rows2 = run("sales", cells2)
+    assert rows2[0]["amount_num"] == 115094.0 and rows2[0]["amount_krw"] is None
+    assert rows2[0]["unit_status"] == "conflict"
+    # 한국 금액 뒤 괄호가 외화가 아니면 숫자로 읽지 않는다
+    assert bi.split_krw_fx("100 (3.4%)") is None and bi.split_krw_fx("100 (가)") is None
+
+
+def _order_cells(first_hdrs, body, unit="(단위 : 백만원)"):
+    hdr = [
+        *first_hdrs,
+        "수주총액|금액",
+        "기납품액|금액",
+        "수주잔고|금액",
+    ]
+    return mk(hdr, body, unit)
+
+
+def test_orderbook_due_date_header_junggong():
+    cells = _order_cells(
+        ["품목", "착공일자", "준공예정"],
+        [["A공사", "2021-05-27", "2024-05-30", "100", "40", "60"]],
+    )
+    a, rows = run("orders", cells)
+    assert a["adapter"] == "O-A3"
+    r = rows[0]
+    assert r["due_date"] == "2024-05-30" and r["order_date"] == "2021-05-27"
+    assert r["item_raw"] == "A공사" and r["extra_text_raw"] is None
+    for h in ("준공", "완공예정", "완료예정"):
+        c2 = _order_cells(["품목", h], [["A", "2024-05-30", "100", "40", "60"]])
+        assert run("orders", c2)[1][0]["due_date"] == "2024-05-30"
+
+
+def test_orderbook_item_column_wins_over_segment_column():
+    cells = _order_cells(
+        ["사업부문", "품목", "납기"],
+        [["FPD사업부문", "LCD검사장비류 외", "2024-05-30", "100", "40", "60"]],
+    )
+    a, rows = run("orders", cells)
+    r = rows[0]
+    assert r["item_raw"] == "LCD검사장비류 외" and r["extra_text_raw"] == "FPD사업부문"
+    # 품목 열이 없으면 맨 왼쪽 글자 열이 item_raw(1.0.x와 같음)
+    c2 = _order_cells(["구분", "비고2"], [["가", "나", "100", "40", "60"]])
+    r2 = run("orders", c2)[1][0]
+    assert r2["item_raw"] == "가" and r2["extra_text_raw"] == "나"
+
+
+def test_orderbook_numeric_rowspan_continuation_row():
+    cells = _order_cells(
+        ["품목"],
+        [[("A", 1, 1), ("100", 2, 1), ("40", 2, 1), ("60", 2, 1)], ["B"]],
+    )
+    a, rows = run("orders", cells)
+    assert len(rows) == 2
+    assert rows[0]["total_amt_num"] == 100.0 and rows[0]["value_rowspan"] == 2
+    assert rows[1]["item_raw"] == "B" and rows[1]["total_amt_num"] is None
+    assert rows[1]["n_src_cells"] == 0 and rows[1]["value_rowspan"] == 2
+
+
+def test_customer_numeric_rowspan_continuation_row():
+    cells = mk(
+        ["고객", "당기", "전기"],
+        [["A사", ("100", 2, 1), "50"], ["B사", "60"]],
+    )
+    a, rows = run("major_customer_note_consol", cells)
+    b = [x for x in rows if x["name_raw"] == "B사"]
+    assert [x["amount_num"] for x in b] == [None, 60.0]
+    assert b[0]["n_src_cells"] == 0 and b[0]["value_rowspan"] == 2
+
+
+def test_period_less_than_12_months_is_irregular():
+    p = bi.parse_period_label("제1기 (2018년 6~12월)")
+    assert p["irregular"] is True and p["year"] == 2018 and p["n"] == 1
+    assert bi.parse_period_label("제2기 (2019년 1~12월)")["irregular"] is False
+    assert bi.parse_period_label("2024년 1~3월")["irregular"] is True
+    assert bi.parse_period_label("제1기 (2018년 6월~12월)")["irregular"] is True
+    assert bi.parse_period_label("2024년")["irregular"] is False
+
+
+def test_segment_path_uses_entity_label_when_category_columns_empty():
+    cells = mk(
+        ["회사명", "사업부문", "품목", "매출액|2024년", "매출액|2023년"],
+        [
+            ["제일테크", "DECK", "일체형", "10", "9"],
+            [("연 결 조 정", 1, 2), "-", "-1", "-2"],
+            [("합 계", 1, 2), "", "30", "20"],
+        ],
+    )
+    a, rows = run("sales", cells)
+    by = {x["row_idx"]: x for x in rows if x["period_idx"] == 0}
+    assert by[1]["cat_path_raw"] == "DECK > 일체형"
+    assert by[2]["row_kind"] == "adjust" and by[2]["cat_path_raw"] == "연 결 조 정"
+    assert by[3]["row_kind"] == "total" and by[3]["cat_path_raw"] == "합 계"
+
+
+def test_unit_from_value_column_header():
+    cells = mk(
+        ["구분", "매출액(천원)|2024년", "매출액(천원)|2023년"],
+        [["가", "10", "9"], ["나", "1", "2"]],
+        None,
+    )
+    a, rows = run("sales", cells)
+    assert a["unit_status"] == "krw"
+    assert rows[0]["unit_src"] == "col_header" and rows[0]["unit_status"] == "krw"
+    assert rows[0]["unit_raw"] == "(천원)" and rows[0]["amount_krw"] == 10_000.0
+    # 열마다 단위가 다르면 쓰지 않는다
+    c2 = mk(
+        ["구분", "매출액(천원)|2024년", "매출액(백만원)|2023년"],
+        [["가", "10", "9"], ["나", "1", "2"]],
+        None,
+    )
+    a2, rows2 = run("sales", c2)
+    assert a2["unit_status"] == "missing" and rows2[0]["amount_krw"] is None
+    # 표 단위가 있으면 열 머리는 보지 않는다
+    c3 = mk(
+        ["구분", "매출액(천원)|2024년", "매출액(천원)|2023년"],
+        [["가", "10", "9"], ["나", "1", "2"]],
+        "(단위 : 백만원)",
+    )
+    assert run("sales", c3)[1][0]["unit_src"] == "p_before"
+
+
+def test_interp_version_bumped():
+    assert bi.INTERP_VERSION == "disclosure_bizinterp_1.1.0"
