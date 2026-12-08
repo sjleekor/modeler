@@ -48,21 +48,26 @@ def test_kr_csv_is_bounded_and_csat_exception_unknown(tmp_path):
         krx_project_manifest(date(2025, 12, 31), date(2026, 1, 31), holiday_csv=csv)
 
 
-def test_kr_2027_provisional_closures_and_unconfirmed_hours():
+def test_kr_2027_krx_published_closures_and_unconfirmed_hours():
     csv = (Path(__file__).parents[4] / "collector" / "src" / "collector" / "kr" /
            "infra" / "calendar" / "data" / "holidays_krx.csv")
     manifest = krx_project_manifest(date(2026, 12, 1), date(2027, 12, 31), holiday_csv=csv)
-    assert manifest["source"]["holiday_source_status"].endswith("2027_provisional_pre_notice")
+    assert manifest["source"]["holiday_source_status"].endswith("2027_krx_published")
+    assert manifest["source"]["confirmed_through"] == "2027-12-31"
+    assert manifest["source"]["primary_sources"][-1].startswith("KRX data portal holiday list 2027")
     assert manifest["unconfirmed_dates"] == ["2027-01-04", "2027-11-18"]
     cal = SessionCalendar.from_manifest(manifest)
-    for closed in ("2027-01-01", "2027-02-08", "2027-02-09", "2027-08-16", "2027-09-15",
-                   "2027-10-04", "2027-10-11", "2027-12-27", "2027-12-31"):
+    for closed in ("2027-01-01", "2027-02-08", "2027-02-09", "2027-05-03", "2027-07-19",
+                   "2027-08-16", "2027-09-15", "2027-10-04", "2027-10-11", "2027-12-27",
+                   "2027-12-31"):
         assert cal.is_session(date.fromisoformat(closed)) is False
     assert cal.is_session(date(2027, 1, 4)) is True
     assert cal.is_session(date(2027, 12, 30)) is True
     # a 2026-only range keeps the 2026 status
     only_2026 = krx_project_manifest(date(2026, 9, 1), date(2026, 12, 31), holiday_csv=csv)
     assert only_2026["source"]["holiday_source_status"].endswith("primary_crosschecked")
+    assert "confirmed_through" not in only_2026["source"]
+    assert sum(1 for d in manifest["sessions"] if d.startswith("2027")) == 245
 
 
 def test_calendar_manifest_rejects_conflicting_exception_evidence():

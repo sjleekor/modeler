@@ -92,7 +92,7 @@ def test_table_is_provisional_and_documents_its_rule():
     assert result["rule"] == us_expected.RULE_NAME
     assert result["collection_assumption"]["collection_time"] == "15:00"
     assert "sha256=" in result["source_reference"] and result["source_reference"]
-    assert result["calendar_sources"]["kr"]["holiday_csv_sha256"].startswith("9b62b595")
+    assert result["calendar_sources"]["kr"]["holiday_csv_sha256"].startswith("edbcd15e")
     assert result["generated_at"] == GENERATED.isoformat()
     assert table(date(2026, 10, 1), date(2026, 10, 9)) == result
 

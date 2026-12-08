@@ -50,7 +50,7 @@ SCORING_VERSION = "us_scoring_daily_v1"
 PUBLISHER_FILES = ("publish_reports.py", "validate_reports.py")
 REPORTS_REPOSITORY = "sjleekor/stock_reports"
 REPORTS_REMOTE_URL = f"git@github.com:{REPORTS_REPOSITORY}.git"
-KR_CALENDAR = ("KR", date(2026, 1, 1), date(2026, 12, 31))
+KR_CALENDAR = ("KR", date(2026, 1, 1), date(2027, 12, 31))
 US_CALENDAR = ("US", date(2026, 1, 1), date(2027, 12, 31))
 DIR_MODES = {"": 0o750, "config": 0o750, "config/calendars": 0o750, "publisher": 0o750,
              "releases": 0o750, "stock_data": 0o750, "stock_data/us": 0o750,

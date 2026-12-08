@@ -1,10 +1,11 @@
 """Bounded KR/US session manifests with explicit provenance and exceptions.
 
 The US list is transcribed from NYSE's 2026/2027 equity calendar. The KR
-list uses the project's dated KRX holiday file through 2027; 2027 is provisional
-(statutory rules cross-checked against exchange_calendars XKRX on 2026-10-07,
-before KRX's 2027 notice). Unknown future KR dates are outside coverage rather
-than guessed from weekdays.
+list uses the project's dated KRX holiday file through 2027; its 2027 weekdays
+match KRX's published 2027 holiday list (data portal download checked on
+2026-12-08, 16 weekdays; the 2026-10-07 provisional list from XKRX missed the
+05-03 and 07-19 substitute holidays). Unknown future KR dates are outside
+coverage rather than guessed from weekdays.
 """
 
 from __future__ import annotations
@@ -23,7 +24,13 @@ from modeler.serving.calendars import SessionCalendar
 
 NYSE_SOURCE = "https://www.nyse.com/trade/hours-calendars"
 KRX_RULES_SOURCE = "https://global.krx.co.kr/contents/GLB/06/0602/0602020204/GLB0602020204T1.jsp"
-PINNED_KRX_HOLIDAY_SHA256 = "9b62b5956c9185773cdd999fad3306bbf35b2d34d0eb71ce31bdb8b9a6a10538"
+PINNED_KRX_HOLIDAY_SHA256 = "edbcd15eafd4d80796d0570c1505ef8ab68d2ecb3ceec33b6d9f3b717b4830fb"
+#: KRX's own 2027 holiday list (data portal download, sha256 of the file), kept on sj2-server
+#: under research_refs/krx_2027_holidays together with KASA's 2027 calendar release.
+KRX_2027_HOLIDAY_EVIDENCE = (
+    "KRX data portal holiday list 2027, checked 2026-12-08, "
+    "sha256 344133599444bfebb5bd40876a4fb2600eb41b9ca48f07c908f7edf09627e20b"
+)
 KASA_2026_SOURCE = "https://www.kasa.go.kr/prog/bbsArticle/BBSMSTR_000000000010/view.do?bbsId=BBSMSTR_000000000010&nttId=B000000001860Pe2zT3"
 KRX_2026_CALENDAR_SOURCE = "https://kind.krx.co.kr/external/dst/reference/11625/2026%20%EC%BD%94%EC%8A%A4%EB%8B%A5%EC%8B%9C%EC%9E%A5%20%EA%B3%B5%EC%8B%9C%EC%9D%BC%EC%A0%95%20%EC%BA%98%EB%A6%B0%EB%8D%94_vF.pdf"
 HOLIDAY_LAW_2026_SOURCE = "https://www.law.go.kr/LSW/lsLinkCommonInfo.do?lsJoLnkSeq=1033028569"
@@ -36,15 +43,16 @@ KR_HOLIDAYS_2026 = frozenset(date.fromisoformat(day) for day in (
     "2026-09-25", "2026-10-05", "2026-10-09", "2026-12-25",
     "2026-12-31",
 ))
-#: 2027 weekday closures, provisional until KRX publishes its 2027 notice (December).
-#: Lunar New Year 02-07 (Sun) -> 02-08 and substitute 02-09; Liberation Day 08-15 (Sun) -> 08-16;
+#: 2027 weekday closures, as KRX published them (16 weekdays, checked 2026-12-08).
+#: Lunar New Year 02-07 (Sun) -> 02-08 and substitute 02-09; Labor Day 05-01 (Sat) -> 05-03;
+#: Constitution Day 07-17 (Sat) -> 07-19; Liberation Day 08-15 (Sun) -> 08-16;
 #: National Foundation Day 10-03 (Sun) -> 10-04; Hangeul Day 10-09 (Sat) -> 10-11;
 #: Christmas 12-25 (Sat) -> 12-27; year-end closure 12-31.
 KR_HOLIDAYS_2027 = frozenset(date.fromisoformat(day) for day in (
     "2027-01-01", "2027-02-08", "2027-02-09", "2027-03-01",
-    "2027-05-05", "2027-05-13", "2027-08-16", "2027-09-14",
-    "2027-09-15", "2027-09-16", "2027-10-04", "2027-10-11",
-    "2027-12-27", "2027-12-31",
+    "2027-05-03", "2027-05-05", "2027-05-13", "2027-07-19",
+    "2027-08-16", "2027-09-14", "2027-09-15", "2027-09-16",
+    "2027-10-04", "2027-10-11", "2027-12-27", "2027-12-31",
 ))
 _KR_WEEKDAY_HOLIDAYS = {2026: KR_HOLIDAYS_2026, 2027: KR_HOLIDAYS_2027}
 #: First session of the year and CSAT day can open late; no exchange notice is on file.
@@ -160,7 +168,7 @@ def krx_project_manifest(
 
     The project file is only an integrity-pinned input. Its 2026 weekdays are
     separately checked against government holidays and KRX market rules; 2027
-    weekdays are checked against the provisional statutory list above.
+    weekdays are checked against KRX's published 2027 list above.
     Dated exceptional hours require their own exchange notice.
     """
     if start < date(2026, 1, 1) or end > date(2027, 12, 31) or start > end:
@@ -186,15 +194,20 @@ def krx_project_manifest(
         "sessions": sessions, "overrides": [], "unconfirmed_dates": unconfirmed,
         "source": {"url": KRX_RULES_SOURCE, "holiday_csv_sha256": holiday_sha,
                    "holiday_source_status": (
-                       "project_derived_integrity_pinned_2026_primary_crosschecked_2027_provisional_pre_notice"
+                       "project_derived_integrity_pinned_2026_primary_crosschecked_2027_krx_published"
                        if end.year >= 2027 else
                        "project_derived_integrity_pinned_and_2026_weekday_dates_primary_crosschecked"),
                    "checked_on": "2026-09-30",
                    "primary_sources": [KASA_2026_SOURCE, HOLIDAY_LAW_2026_SOURCE,
                                        JULY_HOLIDAY_2026_SOURCE, ELECTION_2026_SOURCE,
-                                       KRX_2026_CALENDAR_SOURCE, KRX_RULES_SOURCE],
+                                       KRX_2026_CALENDAR_SOURCE, KRX_RULES_SOURCE]
+                                      + ([KRX_2027_HOLIDAY_EVIDENCE] if end.year >= 2027 else []),
                    "basis": "2026 government holiday calendar, subsequent public-holiday amendments, election day, KRX year-end closure and regular hours; dated exceptional hours unverified"},
     }
+    if end.year >= 2027:
+        # KRX's 2027 list covers the whole year, so closures are confirmed through the end;
+        # dated exceptional hours (first session, CSAT) stay in unconfirmed_dates.
+        manifest["source"]["confirmed_through"] = end.isoformat()
     SessionCalendar.from_manifest(manifest)
     return manifest
 

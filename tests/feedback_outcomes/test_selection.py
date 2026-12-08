@@ -544,3 +544,18 @@ def test_pure_selection_no_external_reads_and_stable_identity(calendar, monkeypa
     assert first == second
     assert event == original
     assert len({c["cohort_ref"] for c in first["cohorts"]}) == 2
+
+
+def test_real_kr_manifest_with_krx_published_2027_is_not_held_as_provisional():
+    from pathlib import Path
+
+    from modeler.serving.calendar_sources import krx_project_manifest
+
+    csv = (Path(__file__).parents[3] / "collector" / "src" / "collector" / "kr" /
+           "infra" / "calendar" / "data" / "holidays_krx.csv")
+    data = krx_project_manifest(date(2026, 1, 1), date(2027, 12, 31), holiday_csv=csv)
+    cal = Calendar.from_manifest(data)
+    result = entry_exit("2027-01-05", "2027-01-05T10:05:00+09:00", cal)
+    assert "calendar_holiday_provisional" not in result["reasons"]
+    assert "calendar_holiday_coverage_unconfirmed" not in result["reasons"]
+    assert result["entry_session"] == "2027-01-05"

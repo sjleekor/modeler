@@ -200,7 +200,7 @@ def test_coordinator_accepts_the_config(world):
     assert len(jobs) == 3 and fixture is False
     summary = world["summary"]
     assert summary["validation"]["config_ok"] is True and summary["select_executed"] is False
-    assert summary["validation"]["calendars"]["kr_calendar"]["coverage"] == ["2026-01-01", "2026-12-31"]
+    assert summary["validation"]["calendars"]["kr_calendar"]["coverage"] == ["2026-01-01", "2027-12-31"]
     assert summary["validation"]["calendars"]["us_calendar"]["coverage"] == ["2026-01-01", "2027-12-31"]
 
 

@@ -38,7 +38,7 @@ Cronicle API key는 별도 관리자 절차로 교체했습니다. 비밀 없는
 
 ## KR prepare 휴장일 CSV
 
-`kr_live_prepare`는 collector 패키지 데이터 `holidays_krx.csv`로 거래일을 계산합니다. frozen release는 `*.py`만 복사하므로 release 트리에서 돌릴 때는 CSV를 `--holidays-csv`로 넘겨야 합니다. CSV를 찾지 못하면 주말만 제외하고 계속하지 않고 멈춥니다. 사용한 달력은 prepare manifest의 `holiday_calendar`에 남습니다. 이 CSV는 2014년부터 2027-12-31까지 있습니다. 2027 행은 법정 공휴일 규칙으로 구하고 XKRX와 맞춰 본 잠정값입니다(2026-10-07, KRX 공고 전). 12월에 공고가 나오면 다시 대조하십시오. 2028년 이후 D는 CSV를 갱신하기 전까지 prepare가 멈춥니다. 2027년 안에 갱신하십시오. frozen release의 추론 경로(`adapters`→`kr_serving`·`us_daily`)는 이 CSV를 쓰지 않습니다.
+`kr_live_prepare`는 collector 패키지 데이터 `holidays_krx.csv`로 거래일을 계산합니다. frozen release는 `*.py`만 복사하므로 release 트리에서 돌릴 때는 CSV를 `--holidays-csv`로 넘겨야 합니다. CSV를 찾지 못하면 주말만 제외하고 계속하지 않고 멈춥니다. 사용한 달력은 prepare manifest의 `holiday_calendar`에 남습니다. 이 CSV는 2014년부터 2027-12-31까지 있습니다. 2027 행은 KRX 정보데이터시스템의 2027 휴장일 목록(평일 16일)과 같습니다(2026-12-08 확인, 원본은 sj2-server `research_refs/krx_2027_holidays`). 10-07 잠정판은 XKRX와 맞춰 봤다가 05-03(노동절 대체)·07-19(제헌절 대체)를 놓쳤습니다. 2028년 이후 D는 CSV를 갱신하기 전까지 prepare가 멈춥니다. 2027년 안에 갱신하십시오. frozen release의 추론 경로(`adapters`→`kr_serving`·`us_daily`)는 이 CSV를 쓰지 않습니다.
 
 `kr_live_prepare --profile`은 `full`(기본, mart 12개 전부)과 `serving`(모델 피쳐와 품질 컬럼에 필요한 것만)을 고릅니다. `serving`은 vintage mart 둘을 만들지 않고 `feat_fin_scan_daily`를 요청한 컬럼(`fin_log_mcap`)만 담은 projection으로 만들며, 달력도 쓰지 않으므로 CSV 갱신에 막히지 않습니다. 고른 profile은 `_SUCCESS.json`의 `profile`과 `build_profile.json`에 남고, `kr_prepare`가 marker와 디스크의 mart가 맞는지 확인합니다. `full`에서 접수일이 달력 밖인 공시는 `--max-beyond-calendar-rows`(기본 500행)까지는 건수만 `_SUCCESS.json`의 `beyond_calendar`에 남기고 경고합니다. 넘으면 빌드가 멈춥니다.
 
@@ -293,7 +293,7 @@ python3 $B/source/modeler/deploy/prod/provision_serving.py \
 |---|---|---|
 | `venv/` | 검증된 venv의 `cp -a` 사본 (이미 있으면 python·패키지 버전만 검증) | 복사 그대로 |
 | `releases/<id>/` | `release_build`로 만든 non-synthetic release. 만든 뒤 읽기 전용 | 디렉터리 0550, 파일 0440 |
-| `config/` | `ops.json`(0640), `pins.json`, E 표, parity evidence, `calendars/`(KR 2026, US 2026\~2027) | 디렉터리 0750, 나머지 0440 |
+| `config/` | `ops.json`(0640), `pins.json`, E 표, parity evidence, `calendars/`(KR 2026\~2027, US 2026\~2027) | 디렉터리 0750, 나머지 0440 |
 | `publisher/` | `publish_reports.py`, `validate_reports.py` 사본 (검토한 manifest의 sha와 같아야 함) | 0750, 파일 0440 |
 | `stock_data/us/raw`, `derived` | 운영 lake로 가는 symlink (읽기만) | |
 | `stock_data/us/output/` | 실제 디렉터리. prepare가 쓰는 유일한 곳 | 0750 |
