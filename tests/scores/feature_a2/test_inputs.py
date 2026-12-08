@@ -219,6 +219,20 @@ def test_customer_accounting_note_tables_are_dropped_whole():
         )
 
 
+def test_impossible_values_are_unreadable():
+    r = _cu_case([cu_row("R1", AF, "consol", "A", amt=1200.0)])  # 1200 / 1000 sales = 120%
+    assert np.isnan(r["cust_top_pct"])
+    assert (r["cust_status"], r["cust_reason"], r["cust_src"]) == (
+        "unreadable",
+        "out_of_range",
+        None,
+    )
+    assert _cu_case([cu_row("R1", AF, "consol", "A", amt=1000.0)])["cust_top_pct"] == 100.0
+    r = _ob_case([ob_row("R1", AF, "total", 0, 0, -50.0)])
+    assert np.isnan(r["ob_ratio"])
+    assert (r["ob_status"], r["ob_reason"]) == ("unreadable", "out_of_range")
+
+
 # -- supply contracts -------------------------------------------------------------------
 
 

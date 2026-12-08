@@ -99,6 +99,23 @@ def accounting_tables(rows: pd.DataFrame) -> pd.Series:
     return hit.astype(bool).groupby(key).transform("any").astype(bool)
 
 
+def mark_out_of_range(res: pd.DataFrame) -> None:
+    """Impossible values become unreadable (spec 4.2, 12-08 decision before the freeze).
+
+    A backlog below zero or a top customer above 100% of sales is a misread table or unit, not a
+    firm property. The value goes, the reason reads ``out_of_range``; nothing is clipped.
+    """
+    for col, reason, src, bad in (
+        ("ob_ratio", "ob_reason", "ob_src", res["ob_ratio"] < 0),
+        ("cust_top_pct", "cust_reason", "cust_src", res["cust_top_pct"] > 100.0),
+    ):
+        bad = bad.fillna(False).astype(bool)
+        res.loc[bad, col] = np.nan
+        res.loc[bad, reason] = "out_of_range"
+        res.loc[bad, src] = None
+    res.loc[res["cust_reason"] == "out_of_range", "cust_scope"] = None
+
+
 def contract_threshold(large_corp: pd.Series) -> pd.Series:
     """Threshold (percent) by filing form: KOSPI form has ``large_corp``, KOSDAQ form has none."""
     out = pd.Series(spec.THRESH_KOSDAQ_FORM, index=large_corp.index, dtype=float)
@@ -403,6 +420,7 @@ class InputBuilder:
             }
         )
         res = pd.concat([res, ob, cu, ct], axis=1)
+        mark_out_of_range(res)
         res["ob_status"] = res["ob_reason"].map(status_of)
         res["cust_status"] = res["cust_reason"].map(status_of)
         return res[OUTPUT_COLUMNS]
