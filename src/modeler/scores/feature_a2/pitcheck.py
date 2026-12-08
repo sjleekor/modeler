@@ -81,20 +81,21 @@ def sample_contracts(
             f"FROM read_parquet({_quote(str(paths.contract_event))})"
         ).df()
         sup = con.execute(
-            "SELECT rcept_no, superseded_by, CAST(superseded_rcept_dt AS DATE) AS corr_dt, "
+            "SELECT rcept_no, superseded_by, superseded_rcept_dt AS corr_dt, "
             "n_corrections_linked FROM read_parquet("
             f"{_quote(str(paths.correction_dir / 'kr_contract_event_supersede.parquet'))})"
         ).df()
         can = con.execute(
-            "SELECT first_rcept_no_v2 AS rcept_no, CAST(rcept_dt AS DATE) AS cancel_dt "
+            "SELECT first_rcept_no_v2 AS rcept_no, rcept_dt AS cancel_dt "
             "FROM read_parquet("
             f"{_quote(str(paths.correction_dir / 'kr_contract_cancel_v2.parquet'))}) "
             "WHERE first_rcept_no_v2 IS NOT NULL"
         ).df()
     finally:
         con.close()
-    for f, c in ((ev, "af"), (sup, "corr_dt"), (can, "cancel_dt")):
-        f[c] = pd.to_datetime(f[c])
+    ev["af"] = pd.to_datetime(ev["af"])
+    for f, c in ((sup, "corr_dt"), (can, "cancel_dt")):  # 'YYYYMMDD' or 'YYYY-MM-DD' text
+        f[c] = pd.to_datetime(f[c].str.replace("-", "", regex=False), format="%Y%m%d", errors="coerce")
     base_keys = {
         (pd.Timestamp(d), c) for d, c in zip(base["decision_date"], base["corp_code"], strict=True)
     }
