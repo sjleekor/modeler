@@ -95,7 +95,9 @@ def sample_contracts(
         con.close()
     ev["af"] = pd.to_datetime(ev["af"])
     for f, c in ((sup, "corr_dt"), (can, "cancel_dt")):  # 'YYYYMMDD' or 'YYYY-MM-DD' text
-        f[c] = pd.to_datetime(f[c].str.replace("-", "", regex=False), format="%Y%m%d", errors="coerce")
+        f[c] = pd.to_datetime(
+            f[c].str.replace("-", "", regex=False), format="%Y%m%d", errors="coerce"
+        )
     base_keys = {
         (pd.Timestamp(d), c) for d, c in zip(base["decision_date"], base["corp_code"], strict=True)
     }
