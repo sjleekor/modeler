@@ -197,6 +197,28 @@ def test_customer_unreadable_cases():
     assert (r["cust_status"], r["cust_reason"]) == ("unreadable", "no_value")
 
 
+def test_customer_accounting_note_tables_are_dropped_whole():
+    rows = [
+        cu_row("R1", AF, "consol", "고객1", ratio=40.0, table_idx=1),
+        cu_row("R1", AF, "consol", "계약부채 합계", ratio=90.0, table_idx=1),
+        cu_row("R1", AF, "consol", "고객2", ratio=15.0, table_idx=2),
+    ]
+    assert _cu_case(rows)["cust_top_pct"] == 15.0  # table 1 goes with its customer row
+    # a prior-period-only hit still marks the table
+    rows = [
+        cu_row("R1", AF, "consol", "고객1", ratio=40.0, table_idx=1),
+        cu_row("R1", AF, "consol", "매출채권", ratio=5.0, rel=-1, table_idx=1),
+    ]
+    r = _cu_case(rows)
+    assert (r["cust_status"], r["cust_reason"]) == ("unreadable", "accounting_table_only")
+    for name in ["대손충당금(유동)", "선수금", "미수금및국고보조금대체", "계약자산(미청구공사)"]:
+        assert inp.accounting_tables(pd.DataFrame([cu_row("R1", AF, "consol", name)])).all(), name
+    for name in ["삼성전자", "계명대학교", "한국자산관리공사", None]:
+        assert not inp.accounting_tables(pd.DataFrame([cu_row("R1", AF, "consol", name)])).any(), (
+            name
+        )
+
+
 # -- supply contracts -------------------------------------------------------------------
 
 

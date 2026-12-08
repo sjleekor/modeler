@@ -85,6 +85,20 @@ def is_excluded_customer_name(name: Any) -> bool:
     return head in spec.CUSTOMER_EXCLUDED_EXACT
 
 
+def accounting_tables(rows: pd.DataFrame) -> pd.Series:
+    """True for rows of a customer table that holds any accounting-note row name (spec 4.2).
+
+    The whole table goes: contract balances, receivables and allowances listed next to customer
+    names are not sales. Every row of the table counts, whatever its period or kind.
+    """
+    if rows.empty:
+        return pd.Series(False, index=rows.index)
+    norm = rows["name_raw"].astype("string").str.replace(r"\s+", "", regex=True)
+    hit = norm.str.contains(spec.CUSTOMER_ACCOUNTING_PATTERN, regex=True).fillna(False)
+    key = [rows["rcept_no"], rows["table_idx"]]
+    return hit.astype(bool).groupby(key).transform("any").astype(bool)
+
+
 def contract_threshold(large_corp: pd.Series) -> pd.Series:
     """Threshold (percent) by filing form: KOSPI form has ``large_corp``, KOSDAQ form has none."""
     out = pd.Series(spec.THRESH_KOSDAQ_FORM, index=large_corp.index, dtype=float)
@@ -250,6 +264,10 @@ class InputBuilder:
         rows = self.src.cust_rows
         rows = rows.loc[rows["rcept_no"].isin(rcepts)]
         pit.use(rows, t, "cust_rows")
+        acct = accounting_tables(rows)
+        had_rows = set(rows["rcept_no"])
+        rows = rows.loc[~acct]
+        acct_only = had_rows - set(rows["rcept_no"])
         rows = rows[(rows["period_rel"] == 0) & (rows["row_kind"] == "item")]
         rows = rows.loc[~rows["name_raw"].map(is_excluded_customer_name).astype(bool)]
         g = rows.groupby(["rcept_no", "scope"]).agg(
@@ -286,6 +304,7 @@ class InputBuilder:
         val[amt_ok] = chosen.loc[amt_ok, "amt_max"] / den[amt_ok] * 100.0
         reason = pd.Series("no_value", index=sub.index, dtype=object)
         reason[by_amt & den.isna()] = "no_denominator"
+        reason[sub["doc_rcept_no"].isin(acct_only)] = "accounting_table_only"
         reason[val.notna()] = OB_REASON_PRESENT
         src = pd.Series(None, index=sub.index, dtype=object)
         src[by_ratio] = "ratio"

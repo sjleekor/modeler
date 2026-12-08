@@ -39,6 +39,12 @@ LARGE_CORP_YES = "해당"
 # Section 4.2: customer rows whose name is one of these are dropped.
 CUSTOMER_EXCLUDED_PREFIXES: tuple[str, ...] = ("기타", "그외", "합계", "소계")
 CUSTOMER_EXCLUDED_EXACT: tuple[str, ...] = ("계",)
+# Section 4.2 (12-08 decision before the freeze): a customer table with any row name matching this
+# pattern is an accounting note (contract balances, receivables, allowances, cash-flow adjustments)
+# read as a customer table; the whole table is dropped. Matched on names with whitespace removed.
+CUSTOMER_ACCOUNTING_PATTERN = (
+    r"계약부채|계약자산|채권|선수금|미수금|미청구|초과청구|충당금|이연매출|평가손익|선급|대체$"
+)
 
 # Section 4.4 test 4: total row vs item sum gap.
 TOTAL_ITEM_GAP = 0.01

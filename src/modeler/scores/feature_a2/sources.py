@@ -110,7 +110,8 @@ def load_disclosure_sources(paths: A2Paths, sales: pd.DataFrame, *, verify: bool
         cust = _read(
             con,
             paths.interp_dir / "kr_bizrpt_customer_row.parquet",
-            "SELECT rcept_no, CAST(available_from AS DATE) AS available_from, row_idx, row_kind, scope, "
+            "SELECT rcept_no, CAST(available_from AS DATE) AS available_from, table_idx, row_idx, "
+            "row_kind, scope, "
             "period_rel, name_raw, amount_krw, ratio_pct FROM read_parquet({p})",
             files,
         )

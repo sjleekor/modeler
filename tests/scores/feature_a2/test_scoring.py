@@ -115,32 +115,20 @@ def test_verdict_table_each_row():
     assert f(0.98, 0.99, two, 0.99)["row"] == "observed_improvement"  # margin exactly 0.01
 
 
-def test_coverage_mask_counts_zero_contract_ratio_as_a_value():
+def test_coverage_mask_counts_contract_filings_not_the_zero_ratio():
     inp = pd.DataFrame(
         {
-            "decision_date": [T] * 4,
-            "ticker": list("abcd"),
-            "ob_ratio": [np.nan, 0.1, np.nan, np.nan],
-            "cust_top_pct": [np.nan, np.nan, 20.0, np.nan],
-            "ct_ratio_4q": [0.0, np.nan, np.nan, np.nan],
-            "ct_n_8q_any": [0, 2, 0, 1],
+            "decision_date": [T] * 5,
+            "ticker": list("abcde"),
+            "ob_ratio": [np.nan, 0.1, np.nan, np.nan, np.nan],
+            "cust_top_pct": [np.nan, np.nan, 20.0, np.nan, np.nan],
+            "ct_ratio_4q": [0.0, np.nan, np.nan, 1.2, np.nan],  # 0.0 = "no qualifying filing"
+            "ct_n_4q": [0, 0, 0, 2, np.nan],
+            "ct_n_8q_any": [0, 2, 0, 1, 1],
         }
     )
-    assert scoring.coverage_mask(inp).tolist() == [True, True, True, False]
-    assert scoring.contract_subset_mask(inp).tolist() == [False, True, False, True]
-
-
-def test_coverage_mask_alt_uses_contract_count_not_the_zero_ratio():
-    inp = pd.DataFrame(
-        {
-            "ob_ratio": [np.nan, np.nan, 0.1],
-            "cust_top_pct": [np.nan, np.nan, np.nan],
-            "ct_ratio_4q": [0.0, 1.2, 0.0],  # 0.0 = "no qualifying filing"
-            "ct_n_4q": [0, 2, 0],
-        }
-    )
-    assert scoring.coverage_mask(inp).tolist() == [True, True, True]
-    assert scoring.coverage_mask_alt(inp).tolist() == [False, True, True]
+    assert scoring.coverage_mask(inp).tolist() == [False, True, True, True, False]
+    assert scoring.contract_subset_mask(inp).tolist() == [False, True, False, True, True]
 
 
 def test_subset_r_and_merge_flags():

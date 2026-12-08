@@ -34,10 +34,13 @@ def ob_row(rcept, af, kind, table_idx, row_idx, amt):
     }
 
 
-def cu_row(rcept, af, scope, name, amt=np.nan, ratio=np.nan, kind="item", rel=0, row_idx=0):
+def cu_row(
+    rcept, af, scope, name, amt=np.nan, ratio=np.nan, kind="item", rel=0, row_idx=0, table_idx=0
+):
     return {
         "rcept_no": rcept,
         "available_from": D(af),
+        "table_idx": table_idx,
         "row_idx": row_idx,
         "row_kind": kind,
         "scope": scope,

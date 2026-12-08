@@ -18,7 +18,6 @@ from modeler.scores.earnings_a import seal, stage2
 from modeler.scores.feature_a2 import models, spec
 
 KEYS = ["decision_date", "ticker"]
-COVERAGE_COLUMNS = ("ob_ratio", "cust_top_pct", "ct_ratio_4q")
 
 
 def _col(model: str) -> str:
@@ -73,20 +72,12 @@ def r_equal_date_mean(r_dates: pd.Series) -> float:
 
 
 def coverage_mask(inputs: pd.DataFrame) -> pd.Series:
-    """R_cov rows (6.2): any of ob_ratio, cust_top_pct, ct_ratio_4q has a value at the date.
+    """R_cov rows (6.2, corrected 12-08): ``ob_ratio`` or ``cust_top_pct`` has a value, or at least
+    one qualifying supply-contract filing in the last 4 quarters (``ct_n_4q > 0``).
 
-    ``ct_ratio_4q = 0`` counts as a value. The mask is known at the decision date.
-    """
-    return inputs[list(COVERAGE_COLUMNS)].notna().any(axis=1)
-
-
-def coverage_mask_alt(inputs: pd.DataFrame) -> pd.Series:
-    """Record-only variant of R_cov: ``ct_n_4q > 0`` instead of "``ct_ratio_4q`` is not null".
-
-    Read literally, "ct_ratio_4q = 0 counts as a value" makes almost every row covered (99.7% at
-    2026-09-30, because 0 is the value when no filing qualifies), while the preregistration expects
-    35-48%. This variant, which matches that expectation (45.6% at 2026-09-30), is reported next
-    to the literal mask and never decides a sentence.
+    ``ct_ratio_4q`` is 0 when no filing qualifies, so "not null" would cover almost every row
+    (99.7% at 2026-09-30); the draft's "0 counts as a value" was a wording error. Known at the
+    decision date.
     """
     return (
         inputs["ob_ratio"].notna()
@@ -105,7 +96,6 @@ def merge_flags(df: pd.DataFrame, inputs: pd.DataFrame) -> pd.DataFrame:
     flags = inputs[KEYS].copy()
     flags["decision_date"] = flags["decision_date"].map(seal._to_date)
     flags["cov"] = coverage_mask(inputs).to_numpy()
-    flags["cov_alt"] = coverage_mask_alt(inputs).to_numpy()
     flags["ct_subset"] = contract_subset_mask(inputs).to_numpy()
     flags = flags.rename(columns={"decision_date": "_d"})
     return df.merge(flags, on=["_d", "ticker"], how="left", validate="1:1")
