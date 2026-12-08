@@ -80,6 +80,21 @@ def coverage_mask(inputs: pd.DataFrame) -> pd.Series:
     return inputs[list(COVERAGE_COLUMNS)].notna().any(axis=1)
 
 
+def coverage_mask_alt(inputs: pd.DataFrame) -> pd.Series:
+    """Record-only variant of R_cov: ``ct_n_4q > 0`` instead of "``ct_ratio_4q`` is not null".
+
+    Read literally, "ct_ratio_4q = 0 counts as a value" makes almost every row covered (99.7% at
+    2026-09-30, because 0 is the value when no filing qualifies), while the preregistration expects
+    35-48%. This variant, which matches that expectation (45.6% at 2026-09-30), is reported next
+    to the literal mask and never decides a sentence.
+    """
+    return (
+        inputs["ob_ratio"].notna()
+        | inputs["cust_top_pct"].notna()
+        | (inputs["ct_n_4q"].fillna(0) > 0)
+    )
+
+
 def contract_subset_mask(inputs: pd.DataFrame) -> pd.Series:
     """Record-only subset (3): any supply contract filing within the last 8 quarters."""
     return inputs["ct_n_8q_any"].fillna(0) > 0
@@ -90,6 +105,7 @@ def merge_flags(df: pd.DataFrame, inputs: pd.DataFrame) -> pd.DataFrame:
     flags = inputs[KEYS].copy()
     flags["decision_date"] = flags["decision_date"].map(seal._to_date)
     flags["cov"] = coverage_mask(inputs).to_numpy()
+    flags["cov_alt"] = coverage_mask_alt(inputs).to_numpy()
     flags["ct_subset"] = contract_subset_mask(inputs).to_numpy()
     flags = flags.rename(columns={"decision_date": "_d"})
     return df.merge(flags, on=["_d", "ticker"], how="left", validate="1:1")

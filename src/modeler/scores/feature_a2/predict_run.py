@@ -246,6 +246,7 @@ def run_score(
         "perm_R": [float(x) for x in perm],
         "verdict": verdict,
         "R_cov": scoring.subset_r(df, df["cov"], "R_cov"),
+        "R_cov_alt_ct_n_gt_0": scoring.subset_r(df, df["cov_alt"], "R_cov_alt"),
         "R_contract_subset": scoring.subset_r(df, df["ct_subset"], "contract_subset"),
         "d_mean": float(scoring.firm_d(df).mean()),
         "n_scored": int(len(df)),

@@ -130,6 +130,19 @@ def test_coverage_mask_counts_zero_contract_ratio_as_a_value():
     assert scoring.contract_subset_mask(inp).tolist() == [False, True, False, True]
 
 
+def test_coverage_mask_alt_uses_contract_count_not_the_zero_ratio():
+    inp = pd.DataFrame(
+        {
+            "ob_ratio": [np.nan, np.nan, 0.1],
+            "cust_top_pct": [np.nan, np.nan, np.nan],
+            "ct_ratio_4q": [0.0, 1.2, 0.0],  # 0.0 = "no qualifying filing"
+            "ct_n_4q": [0, 2, 0],
+        }
+    )
+    assert scoring.coverage_mask(inp).tolist() == [True, True, True]
+    assert scoring.coverage_mask_alt(inp).tolist() == [False, True, True]
+
+
 def test_subset_r_and_merge_flags():
     df = _scored(gain=0.2)
     inp = pd.DataFrame(
@@ -139,6 +152,7 @@ def test_subset_r_and_merge_flags():
             "ob_ratio": np.where(np.arange(N) % 2 == 0, 0.1, np.nan),
             "cust_top_pct": np.nan,
             "ct_ratio_4q": np.nan,
+            "ct_n_4q": 0,
             "ct_n_8q_any": 0,
         }
     )

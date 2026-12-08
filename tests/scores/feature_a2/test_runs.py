@@ -127,6 +127,7 @@ def test_score_end_to_end_on_synthetic_predictions(tmp_path, monkeypatch):
             "ob_ratio": np.where(np.arange(N) % 3 == 0, 0.1, np.nan),
             "cust_top_pct": np.nan,
             "ct_ratio_4q": np.nan,
+            "ct_n_4q": 0,
             "ct_n_8q_any": np.arange(N) % 2,
         }
     )
