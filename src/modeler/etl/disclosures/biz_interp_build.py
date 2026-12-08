@@ -431,7 +431,7 @@ PASSED_NAMES = {
     "orderbook": "kr_bizrpt_orderbook_row",
     "segment_sales": "kr_bizrpt_segment_sales_row",
 }
-VERDICT_DATE = "2026-10-29"
+VERDICT_DATE = "2026-11-17"  # 1.1.1 새 표본 대조 판정일 (1.0.x 판정은 2026-10-29)
 
 
 def run_full(
@@ -537,8 +537,8 @@ def run_full(
             "(passed==True, diag와 같은 스키마, derived 승격 대상)."
         ),
         "rules_status": (
-            f"{bi.INTERP_VERSION} 규칙은 새 대조 전(검증 전)이다. PASSED·verdict_date는 1.0.x의 옛 판정이고, "
-            "kr_bizrpt_*_row.parquet(passed==True)는 이 버전에서 derived 승격 대상이 아니다."
+            f"{bi.INTERP_VERSION} 규칙은 2026-11-17 새 표본 대조(115표·881행)에서 PASSED 6군이 모두 "
+            "문턱을 넘었다(1.0.x 판정과 같은 군). kr_bizrpt_*_row.parquet(passed==True)는 derived 승격 대상이다."
         ),
         "verdict_date": VERDICT_DATE,
         "passed_groups": sorted(f"{t}:{a}" for t, a in bi.PASSED),
