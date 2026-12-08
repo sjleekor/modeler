@@ -285,14 +285,20 @@ def summarize(rows: list[dict], path: Path) -> list[dict]:
     return out
 
 
-def run_assign(root: Path, snapshot: str, out_dir: Path, limit: int | None = None) -> dict:
+def run_assign(
+    root: Path,
+    snapshot: str,
+    out_dir: Path,
+    limit: int | None = None,
+    include_verify_sample: bool = False,
+) -> dict:
     t0 = time.time()
     snap = snapshot_dir(root, snapshot)
     index_path = snap / "kr_bizrpt_section_index.parquet"
     cell_glob = str(snap / "kr_bizrpt_table_cell" / "**" / "*.parquet")
     con = duckdb.connect()
     ex, ex_files = excluded_docs(root)
-    docs, n_all, n_excl = population_docs(con, index_path, ex)
+    docs, n_all, n_excl = population_docs(con, index_path, set() if include_verify_sample else ex)
     if limit:
         docs = docs[:limit]
     rows: list[dict] = []
@@ -319,13 +325,19 @@ def run_assign(root: Path, snapshot: str, out_dir: Path, limit: int | None = Non
         if (snap / "manifest.json").exists()
         else None,
         "n_docs_in_index": n_all,
+        "include_verify_sample": include_verify_sample,
         "n_docs_excluded_verify_sample": n_excl,
         "excluded_files": ex_files,
         "n_docs_scanned": len(docs),
         "n_tables_scanned": n_tables_seen,
         "n_rows": len(rows),
         "sections_scanned": list(SECTIONS),
-        "note": "표마다 대상·어댑터만 붙인 목록. 해석 값(이름·금액·기간 값)은 없다. verify_sample 문서의 셀은 읽지 않았다.",
+        "note": "표마다 대상·어댑터만 붙인 목록. 해석 값(이름·금액·기간 값)은 없다. "
+        + (
+            "verify_sample 문서까지 포함했다(--include-verify-sample)."
+            if include_verify_sample
+            else "verify_sample 문서의 셀은 읽지 않았다."
+        ),
         "elapsed_sec": round(time.time() - t0, 1),
     }
     (out_dir / "interp_assignment.manifest.json").write_text(
@@ -419,7 +431,7 @@ PASSED_NAMES = {
     "orderbook": "kr_bizrpt_orderbook_row",
     "segment_sales": "kr_bizrpt_segment_sales_row",
 }
-VERDICT_DATE = "2026-10-29"
+VERDICT_DATE = "2026-11-17"  # 1.1.1 새 표본 대조 판정일 (1.0.x 판정은 2026-10-29)
 
 
 def run_full(
@@ -524,6 +536,10 @@ def run_full(
             "kr_bizrpt_{customer,orderbook,segment_sales}_row.parquet = 메인 대조 판정 합격 군만"
             "(passed==True, diag와 같은 스키마, derived 승격 대상)."
         ),
+        "rules_status": (
+            f"{bi.INTERP_VERSION} 규칙은 2026-11-17 새 표본 대조(115표·881행)에서 PASSED 6군이 모두 "
+            "문턱을 넘었다(1.0.x 판정과 같은 군). kr_bizrpt_*_row.parquet(passed==True)는 derived 승격 대상이다."
+        ),
         "verdict_date": VERDICT_DATE,
         "passed_groups": sorted(f"{t}:{a}" for t, a in bi.PASSED),
         "judged_not_passed_groups": sorted(f"{t}:{a}" for t, a in bi.JUDGED - bi.PASSED),
@@ -570,6 +586,11 @@ def main(argv: list[str] | None = None) -> None:
     a = sub.add_parser("assign", help="모집단 표마다 대상·어댑터 목록(값 없음)")
     a.add_argument("--snapshot", default=SNAPSHOT_DEFAULT)
     a.add_argument("--out", type=Path, default=None)
+    a.add_argument(
+        "--include-verify-sample",
+        action="store_true",
+        help="verify_sample/ 문서까지 포함(기본: 제외)",
+    )
     a.add_argument("--limit", type=int, default=None, help="시험용: 앞 N 문서만")
     i = sub.add_parser("interp", help="지정 문서만 해석 (문서 목록 필수)")
     i.add_argument("--snapshot", default=SNAPSHOT_DEFAULT)
@@ -598,7 +619,7 @@ def main(argv: list[str] | None = None) -> None:
         return
     if args.cmd == "assign":
         out = args.out or (root / "kr" / "output" / OUT_NAME)
-        res = run_assign(root, args.snapshot, out, args.limit)
+        res = run_assign(root, args.snapshot, out, args.limit, args.include_verify_sample)
         print(json.dumps(res["manifest"], ensure_ascii=False, indent=1))
     else:
         res = run_interp(root, args.snapshot, args.rcept_list, args.out)

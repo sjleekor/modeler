@@ -59,6 +59,40 @@ C-A*2 · C-AP*2 · O-QA3 · S-AP · S-AP*n · S-AP-in-cell. C-A(45행)·O-A3(57�
 못해 합격이 아니다. S-A*n은 89.8%로 불합격이다. 단위 오류는 0이다. 해석 규칙은 바꾸지 않았고,
 문서 단위 상태·승격 대상은 ``PASSED``만 쓴다.
 ``JUDGED``는 판정 후보였던 군(표본 추출·``judged`` 열)이다.
+
+1.1.1 판정 (2026-11-17): 10-29 표본·예약 표본과 겹치지 않는 새 표본 115표·881행을 메인이 대조해
+``PASSED`` 6군이 모두 1.0.x와 같은 문턱을 넘었다(엄격 일치율 94.6~100%, 단위 오류 0). ``PASSED``는
+그대로이고 이 판정으로 1.1.1 행을 ``derived/``에 올린다.
+
+1.1.1 (10-29): 비율 라벨을 칸 단위로 판정(``플랜트 장비, 중장비`` 오탐 제거), 합계류 행은
+칸이 실제 ``%``일 때만 비율로 옮김, 수주 날짜 열의 ``소 계``·``합 계``도 ``row_kind`` 판정에 넣음
+(``due_date``에는 날짜로 읽히는 글자만 들어감), ``value_rowspan`` 정의 고정(아래 5).
+
+1.1.0 (2026-10-29, 메인 대조 결함 1~8 수정 — **새 규칙은 아직 검증 전**이다)
+---------------------------------------------------------------------------
+``PASSED``는 1.0.x 판정 결과 그대로이고, 1.1.0 규칙의 새 대조 표본·판정이 나오면 바뀐다.
+
+1. 접두 붙은 합계·소계·조정 행(``수출합계``·``패션부문 계``·``내부거래 제거 등``·
+   ``순매출액``)을 ``item``으로 두지 않는다. 복합 라벨은 어느 칸에 있어도 센다(왼쪽 우선).
+   ``기타매출 소계 > 내 수``처럼 소계 이름이 rowspan으로 이어진 그룹 머리이면 그 아래
+   ``내 수``·``수 출``·``소 계`` 행이 전부 ``subtotal``이다. 이 행들은 그 합계 그룹의 일부이고
+   (``합 계 > 수 출``이 ``total``인 것과 같다) 판정(#092·#094)도 ``item``을 틀림으로 봤다.
+   ``계``로 끝나는 말은 ``기계``·``설계``와 겹치므로 (공백 뒤 두 글자 이상 접두 + ``계``)
+   또는 (``부문·매출·제품·상품·부품·사업·용역·서비스`` + ``계``)일 때만 센다.
+2. ``row_kind = 'ratio'`` (새 값): 라벨 칸이 ``비율·비중·구성비``로 끝나거나 금액 칸이 전부
+   ``%``인 행. 숫자는 ``amount_num``·``amount_krw`` 없이 ``ratio_raw``·``ratio_pct``에 둔다.
+   값이 전부 ``%``인 열뿐인 고객 표는 ``C-P*n``이다.
+3. ``115,094 ($100,607)``처럼 원 금액 뒤에 외화 금액이 괄호로 붙은 칸은 앞 숫자를
+   ``amount_num``으로 읽는다.
+4. 수주 표: ``준공·완공·완료예정`` 머리는 납기, ``품목``·``품명`` 열이 있으면 그 열이
+   ``item_raw``이고 다른 앞쪽 글자 열은 ``extra_text_raw``.
+5. 숫자 칸 rowspan: 이어지는 행도 값 NULL로 낸다(``n_src_cells = 0``).
+   ``value_rowspan`` 정의: 그 행 **자신의** 값 칸들의 rowspan(매출·고객은 읽은 단위의 첫 값 칸,
+   수주는 값 칸 중 최대 — 1.0.x와 같다). 자기 값이 없는 이어짐 행은 위에서 이어 온 원래 rowspan.
+   다른 칸이 위에서 덮여도 자기 값이 있는 행의 ``value_rowspan``은 바뀌지 않는다.
+6. ``6~12월``처럼 12개월 미만 기간은 ``period_irregular``.
+7. 분류 경로가 비었거나 ``-``뿐이면 경로 밖의 회사명·지역 칸 글자를 경로로 쓴다.
+8. 단위가 없고 값 열 머리에 ``(천원)``이 있으면 그것을 쓴다(``unit_src = 'col_header'``).
 """
 
 from __future__ import annotations
@@ -68,7 +102,7 @@ import re
 import unicodedata
 from datetime import date
 
-INTERP_VERSION = "disclosure_bizinterp_1.0.0"
+INTERP_VERSION = "disclosure_bizinterp_1.1.1"
 
 # ------------------------------------------------------------------ 상수 (결과 전 고정)
 
@@ -95,7 +129,8 @@ JUDGED = frozenset(
     }
 )
 
-# 메인 대조 판정을 통과한 군(2026-10-29, 160표, 계획 12 "대조 결과"). JUDGED의 부분집합이다.
+# 메인 대조 판정을 통과한 군(2026-10-29, 160표, 계획 12 "대조 결과"; 1.1.1은 2026-11-17 새 표본 115표로 다시
+# 판정해 같은 6군이 통과). JUDGED의 부분집합이다.
 # C-A(45행)·O-A3(57행)은 60행 미달로 판정하지 못했고, S-A*n은 89.8%로 불합격이다.
 # 판정 못 한 군은 불합격과 같이 뺀다. 고객 어댑터의 ``+L`` 같은 접미사가 붙으면 합격 군이 아니다.
 PASSED = frozenset(
@@ -231,8 +266,42 @@ def is_placeholder(t: str) -> bool:
 # ------------------------------------------------------------------ §2.2 행 종류
 
 
+_TOTAL_EXACT2 = {"순매출액", "총매출액", "순매출", "총매출"}
+_RE_ADJ_COMPOUND = re.compile(
+    r"^(내부거래제거|내부거래조정|내부매출제거|내부거래상계|연결조정|연결제거|연결상계)(등|후|및제거)?$"
+)
+_RE_KYE_PREFIX = re.compile(r"(부문|매출액?|제품|상품|부품|사업|용역|서비스)계$")
+_RE_RATIO_END = re.compile(r"(비율|비중|구성비)$")
+_RE_PAREN = re.compile(r"[(（][^()（）]*[)）]")
+
+
+def _compound_kind(raw: str) -> str | None:
+    """접두가 붙은 합계·소계·조정 말(복합 라벨). 아니면 None."""
+    t = clean_text(raw)
+    n = norm(t)
+    if len(n) < 3 or len(n) > 20:
+        return None
+    if n in _TOTAL_EXACT2 or n.endswith(("합계", "총계")):
+        return "total"
+    if n.endswith("소계"):
+        return "subtotal"
+    if _RE_ADJ_COMPOUND.match(n):
+        return "adjust"
+    if n.endswith("계"):
+        m = re.search(r"(\S{2,})\s+계$", t)
+        if m and len(norm(m.group(1))) >= 2 or _RE_KYE_PREFIX.search(n):
+            return "subtotal"
+    return None
+
+
 def row_kind_of(texts: list[str]) -> str:
-    """글자 칸들의 공백·괄호를 지운 값으로 total·subtotal·adjust·item을 가른다(왼쪽 우선)."""
+    """글자 칸들의 공백·괄호를 지운 값으로 total·subtotal·adjust·item을 가른다(왼쪽 우선).
+
+    칸마다 왼쪽부터 보며, 낱말이 정확히 ``합계``류인 칸을 먼저 센 뒤(1.0.x)
+    접두가 붙은 합계·소계·조정 말(복합 라벨)을 센다. 복합 라벨이 rowspan으로 이어진
+    그룹 머리이면 그 아래 ``수 출``·``내 수`` 행도 그 합계 그룹의 일부라서 ``item``이
+    아니다(``합 계 > 수 출``이 ``total``인 것과 같다).
+    """
     for t in texts:
         n = norm(t)
         if not n:
@@ -243,7 +312,27 @@ def row_kind_of(texts: list[str]) -> str:
             return "subtotal"
         if n in _ADJUST:
             return "adjust"
+    for t in texts:
+        k = _compound_kind(t)
+        if k:
+            return k
     return "item"
+
+
+def is_ratio_label(texts: list[str]) -> bool:
+    """라벨 **칸** 하나가 ``비율``·``비중``·``구성비``로 끝나면 비율 행이다(1.1.1).
+
+    칸마다 따로 본다(칸끼리·쉼표 사이 글자를 이어 붙이지 않는다). ``(%)``·``(A/B)`` 같은
+    괄호는 뗀다: ``총매출 대비 비율(%)``·``비율(A/B)``·``매출액 비중``은 맞고
+    ``플랜트 장비, 중장비``는 아니다.
+    """
+    for t in texts:
+        if not t:
+            continue
+        c = _RE_PAREN.sub("", clean_text(t)).replace("%", "")
+        if _RE_RATIO_END.search(norm(c)):
+            return True
+    return False
 
 
 # ------------------------------------------------------------------ §2.4 단위
@@ -273,6 +362,16 @@ def unit_parse(u: str | None) -> tuple[str, float | None]:
 # ------------------------------------------------------------------ §2.3 금액(비율) 한 칸
 
 _RE_AP_CELL = re.compile(r"^([\d,.\-()△▲]+)\s*\(\s*(\d+(?:\.\d+)?)\s*%?\s*\)$")
+
+
+_RE_FX_PAREN = re.compile(r"^([\d,.\-△▲]+)\s*\(\s*(?:US\s*\$|USD|\$)\s*[\d,.\-]+\s*\)$", re.I)
+
+
+def split_krw_fx(text: str | None) -> float | None:
+    """``115,094 ($100,607)`` → 115094.0 (앞 금액만). 괄호 안이 외화 금액이 아니면 None."""
+    t = unicodedata.normalize("NFKC", text or "").strip()
+    m = _RE_FX_PAREN.match(t)
+    return parse_plain_num(m.group(1)) if m else None
 
 
 def parse_plain_num(s: str) -> float | None:
@@ -385,6 +484,10 @@ def parse_period_label(label: str) -> dict:
                 m2 = re.search(r"(?<!\d)'?(\d{2})년", t)
                 if m2:
                     out["year"] = 2000 + int(m2.group(1))
+    mr = re.search(r"(?<!\d)(\d{1,2})[~∼\-](\d{1,2})월", t)
+    if mr and 1 <= int(mr.group(1)) <= int(mr.group(2)) <= 12:
+        if int(mr.group(2)) - int(mr.group(1)) + 1 < 12:
+            out["irregular"] = True  # ``제1기 (2018년 6~12월)`` 12개월 미만
     mn = re.search(r"제(\d{1,3})(?:\([당전]+\))?기", t) or re.search(r"(?<![\d.])(\d{1,3})기", t)
     if mn:
         out["n"] = int(mn.group(1))
@@ -463,6 +566,9 @@ class Prof:
             lambda: [0, 0, 0, 0]
         )  # 비어 있지 않음, 숫자, AP칸, 자리표시
         lens: dict[int, list[int]] = collections.defaultdict(list)
+        npct: dict[int, list[int]] = collections.defaultdict(
+            lambda: [0, 0]
+        )  # 숫자 칸, ``%`` 붙은 칸
         for c in self.body:
             if (c.get("colspan") or 1) > 1:
                 continue
@@ -474,11 +580,15 @@ class Prof:
             lens[c["col_idx"]].append(len(t))
             if c.get("num_value") is not None:
                 s[1] += 1
+                npct[c["col_idx"]][0] += 1
+                npct[c["col_idx"]][1] += bool(c.get("num_has_pct"))
             elif split_amount_ratio(t) is not None:
                 s[2] += 1
             elif is_placeholder(t):
                 s[3] += 1
         self.nonblank = {k: v[0] for k, v in stats.items()}
+        # 숫자 칸이 전부 ``%``인 열(머리가 금액이어도 값은 비율이다)
+        self.pctcols = {k for k, v in npct.items() if v[0] and v[0] == v[1]}
         # ``-``·``해당없음`` 같은 자리표시 칸은 숫자 열 안의 빈 값으로 본다. 자리표시뿐인 열은
         # 머리에 금액·수량·비율·기간 낱말이 있을 때만 숫자 열이다.
         self.numfrac = {}
@@ -678,7 +788,7 @@ def plan_customer(prof: Prof) -> dict:
     rest = others[i:]
     while rest and prof.roles[rest[-1]] == "c":
         rest = rest[:-1]
-    s = "".join(prof.roles[k] for k in rest)
+    s = "".join("P" if k in prof.pctcols and prof.roles[k] == "A" else prof.roles[k] for k in rest)
     nlead = 1 + len(lead_extra)
     suffix = "+L" if nlead > 1 else ""
     pk = lambda ks: [_period_key(prof.path.get(k)) for k in ks]  # noqa: E731
@@ -862,6 +972,10 @@ def assign_table(section_key: str, cells: list[dict]) -> dict | None:
         plan = plan_orderbook(prof)
     else:
         plan = plan_segment(prof)
+    if ustat == "missing" and plan.get("adapter") not in (NOT_IN_SCOPE, NO_ADAPTER):
+        hu = unit_from_header(prof, plan)
+        if hu:
+            info["unit_status"] = hu[1]
     info["adapter"] = plan["adapter"]
     info["judged"] = bool(plan.get("judged"))
     info["passed"] = bool(plan.get("passed"))
@@ -1095,8 +1209,52 @@ def _base_row(meta: dict, prof: Prof, key: tuple, ctx: dict) -> dict:
     return r
 
 
+_RE_HDR_UNIT = re.compile(
+    r"[(（]\s*(?:단위\s*[:：]?\s*)?([^()（）]*(?:원|불|달러|\$|usd|엔|위안)[^()（）]*)[)）]", re.I
+)
+
+
+def unit_from_header(prof: Prof, plan: dict) -> tuple[str, str, float | None] | None:
+    """표 단위가 없을 때 값 열 머리의 ``(천원)``을 읽는다. ``(unit_raw, status, factor)``.
+
+    값 열 머리가 서로 다른 단위를 말하면(또는 돈 단위가 아니면) None.
+    """
+    cols: list[int] = []
+    for u in plan.get("units") or []:
+        cols += [u[k] for k in ("a", "m") if u.get(k) is not None]
+    for (_g, m), c in (plan.get("cols") or {}).items():
+        if m == "amt":
+            cols.append(c)
+    found: set[tuple[str, str, float | None]] = set()
+    for k in cols:
+        hit = None
+        for comp in (prof.path.get(k) or "").split("|"):
+            m = _RE_HDR_UNIT.search(unicodedata.normalize("NFKC", comp))
+            if m:
+                hit = "(" + m.group(1).strip() + ")"
+        if hit is None:
+            continue
+        st, fac = unit_parse(hit)
+        if st in ("krw", "foreign"):
+            found.add((hit, st, fac))
+    if len({(st, fac) for _h, st, fac in found}) != 1:
+        return None
+    return sorted(found)[0]
+
+
+def _unit_of(cells: list[dict], assign: dict) -> tuple[str | None, str | None, str, float | None]:
+    """``(unit_raw, unit_src, status, factor)`` — 표 단위, 없으면 값 열 머리 단위."""
+    raw = cells[0].get("unit_raw")
+    st, fac = unit_parse(raw)
+    if st == "missing" and assign.get("_prof") is not None:
+        hu = unit_from_header(assign["_prof"], assign.get("_plan") or {})
+        if hu:
+            return hu[0], "col_header", hu[1], hu[2]
+    return raw, cells[0].get("unit_src"), st, fac
+
+
 def _ctx(meta: dict, cells: list[dict], assign: dict, target: str) -> dict:
-    ustat, fac = unit_parse(cells[0].get("unit_raw"))
+    u_raw, u_src, ustat, fac = _unit_of(cells, assign)
     fy0, endm, src = fy0_of(meta.get("report_nm"), meta.get("rcept_dt"))
     return {
         "parse_status": assign["parse_status"],
@@ -1105,8 +1263,8 @@ def _ctx(meta: dict, cells: list[dict], assign: dict, target: str) -> dict:
         "adapter": assign["adapter"],
         "judged": bool(assign["judged"]),
         "passed": bool(assign.get("passed")),
-        "unit_raw": cells[0].get("unit_raw"),
-        "unit_src": cells[0].get("unit_src"),
+        "unit_raw": u_raw,
+        "unit_src": u_src,
         "unit_status": ustat,
         "unit_factor": fac,
         "hdr_rule": cells[0].get("tbl_header_rule"),
@@ -1129,8 +1287,62 @@ def _cell_text(c: dict | None) -> str | None:
     return t if t else None
 
 
-def _read_unit(unit: dict, rowc: dict[int, dict]) -> dict | None:
-    """행에서 한 기간 단위(금액·비율 또는 금액(비율) 칸)를 읽는다. 값 칸이 전부 비면 None."""
+class SpanTrack:
+    """숫자 칸 rowspan 추적(§2.1). 위 행에서 이어지는 값 열을 ``{열: rowspan}``으로 준다."""
+
+    def __init__(self, cols: list[int]):
+        self.cols = [c for c in cols if c is not None]
+        self.end: dict[int, tuple[int, int]] = {}
+
+    def step(self, ri: int, rowc: dict[int, dict]) -> dict[int, int]:
+        cov: dict[int, int] = {}
+        for col in self.cols:
+            if col in rowc:
+                rs = rowc[col].get("rowspan") or 1
+                if rs > 1:
+                    self.end[col] = (ri + rs - 1, rs)
+                else:
+                    self.end.pop(col, None)
+            elif col in self.end:
+                if ri <= self.end[col][0]:
+                    cov[col] = self.end[col][1]
+                else:
+                    del self.end[col]
+        return cov
+
+
+def _is_pct_cell(c: dict | None) -> bool:
+    return bool(
+        c is not None and _cell_text(c) and c.get("num_value") is not None and c.get("num_has_pct")
+    )
+
+
+def _row_all_pct(units: list[dict], rowc: dict[int, dict]) -> bool:
+    """금액 칸(``a``·``m``)이 하나 이상 있고 값이 든 칸이 전부 ``%``이면 True."""
+    cells = [
+        rowc.get(u[k])
+        for u in units
+        for k in ("a", "m")
+        if u.get(k) is not None
+        and _cell_text(rowc.get(u[k]))
+        and not is_placeholder(_txt(rowc[u[k]]))
+    ]
+    return bool(cells) and all(_is_pct_cell(c) for c in cells)
+
+
+def _as_ratio(v: dict) -> None:
+    """비율 행: 금액 칸의 숫자를 ``ratio_*``로 옮기고 금액은 비운다."""
+    if v["ratio_raw"] is None and v["amount_raw"] is not None:
+        v["ratio_raw"], v["ratio_pct"] = v["amount_raw"], v["amount_num"]
+        v["amount_raw"] = None
+    v["amount_num"] = None
+
+
+def _read_unit(unit: dict, rowc: dict[int, dict], cov: dict[int, int] | None = None) -> dict | None:
+    """행에서 한 기간 단위(금액·비율 또는 금액(비율) 칸)를 읽는다. 값 칸이 전부 비면 None.
+
+    ``cov``(위 행 rowspan이 덮는 값 열)에 이 단위의 열이 있으면 값 NULL 행(``n = 0``)을 낸다.
+    """
     out = {
         "amount_num": None,
         "amount_raw": None,
@@ -1147,6 +1359,8 @@ def _read_unit(unit: dict, rowc: dict[int, dict]) -> dict | None:
         any_val = True
         out["amount_raw"] = _txt(a)
         out["amount_num"] = a.get("num_value")
+        if out["amount_num"] is None:
+            out["amount_num"] = split_krw_fx(_txt(a))
         out["rs"] = a.get("rowspan") or 1
         out["n"] += 1
     if p is not None and _cell_text(p):
@@ -1168,6 +1382,13 @@ def _read_unit(unit: dict, rowc: dict[int, dict]) -> dict | None:
             out["ratio_raw"] = raw
         else:
             out["amount_num"] = m.get("num_value")
+            if out["amount_num"] is None:
+                out["amount_num"] = split_krw_fx(raw)
+    if not any_val and cov:
+        for key in ("a", "p", "m"):
+            if unit.get(key) is not None and unit[key] in cov:
+                out["rs"] = cov[unit[key]]
+                return out
     return out if any_val else None
 
 
@@ -1185,13 +1406,23 @@ def interp_customer(
     src = SRC_NOTE[section_key]
     scope = "consol" if src == "note_consol" else "sep"
     rows = []
+    track = SpanTrack([x for u in units for x in (u.get("a"), u.get("p"))])
     for ri, rowc, texts in _carry_texts(prof, text_cols):
         name_t = texts.get(plan["name_col"])
-        kind = row_kind_of([texts.get(k, "") for k in text_cols])
+        labels = [texts.get(k, "") for k in text_cols]
+        kind = row_kind_of(labels)
+        # 비율 행: 금액 칸이 실제로 ``%``이거나, 라벨이 비율이고 ``item``인 행
+        # (합계·소계·조정 행은 칸이 ``%``일 때만 값을 옮긴다)
+        ratio_row = _row_all_pct(units, rowc) or (is_ratio_label(labels) and kind == "item")
+        if ratio_row and kind == "item":
+            kind = "ratio"
+        cov = track.step(ri, rowc)
         for pi, (u, per) in enumerate(zip(units, pers)):
-            v = _read_unit(u, rowc)
+            v = _read_unit(u, rowc, cov)
             if v is None:
                 continue
+            if ratio_row:
+                _as_ratio(v)
             nm, note = split_name_note(name_t) if name_t else (None, None)
             anon, label = anon_info(nm)
             r = _base_row(meta, prof, (section_key, table_idx), ctx)
@@ -1256,15 +1487,39 @@ def interp_segment(
     desc_cols += plan["tail"]
     text_cols = plan["lead"] + plan["tail"]
     rows = []
+    track = SpanTrack([x for u in units for x in (u.get("a"), u.get("p"), u.get("m"))])
     for ri, rowc, texts in _carry_texts(prof, text_cols):
-        kind = row_kind_of([texts.get(k, "") for k in plan["lead"]])
+        labels = [texts.get(k, "") for k in plan["lead"]]
+        kind = row_kind_of(labels)
+        # 비율 행: 금액 칸이 실제로 ``%``이거나, 라벨이 비율이고 ``item``인 행
+        # (합계·소계·조정 행은 칸이 ``%``일 때만 값을 옮긴다)
+        ratio_row = _row_all_pct(units, rowc) or (is_ratio_label(labels) and kind == "item")
+        if ratio_row and kind == "item":
+            kind = "ratio"
         cats = [texts.get(k) or None for k in cat_cols]
         path = [x for x in cats if x]
         dedup = [x for i, x in enumerate(path) if i == 0 or x != path[i - 1]]
+        if not dedup or all(is_placeholder(x) for x in dedup):
+            # 경로 열이 비었거나 ``-``뿐: 경로 밖 열(회사명·지역)에 걸친 라벨을 쓴다
+            alt = next(
+                (
+                    texts[k]
+                    for k in plan["lead"]
+                    if k in region_cols + entity_cols
+                    and texts.get(k)
+                    and not is_placeholder(texts[k])
+                ),
+                None,
+            )
+            if alt:
+                dedup = [alt]
+        cov = track.step(ri, rowc)
         for pi, (u, per) in enumerate(zip(units, pers)):
-            v = _read_unit(u, rowc)
+            v = _read_unit(u, rowc, cov)
             if v is None:
                 continue
+            if ratio_row:
+                _as_ratio(v)
             r = _base_row(meta, prof, (section_key, table_idx), ctx)
             r.update(
                 row_idx=ri, period_idx=pi, row_kind=kind, value_rowspan=v["rs"], n_src_cells=v["n"]
@@ -1318,10 +1573,12 @@ def interp_orderbook(
     plan, prof = assign["_plan"], assign["_prof"]
     ctx = _ctx(meta, cells, assign, "orderbook")
     roles: dict[int, str] = {}
-    item_set = False
+    free: list[int] = []
     for k in plan["lead"]:
         h = prof.header_norm(k)
-        if re.search("수주일|계약일|일자", h):
+        if re.search("준공|완공|완료예정", h):
+            roles[k] = "due_date"
+        elif re.search("수주일|계약일|일자", h):
             roles[k] = "order_date"
         elif re.search("납기|완료|인도|종료", h):
             roles[k] = "due_date"
@@ -1331,30 +1588,36 @@ def interp_orderbook(
             roles[k] = "orderer"
         elif re.search("공사명|사업명|프로젝트|계약명|건명", h):
             roles[k] = "project"
-        elif not item_set:
-            roles[k] = "item"
-            item_set = True
         else:
-            roles[k] = "extra"
+            free.append(k)
+    # 남은 글자 열 중 머리가 품목·품명인 열이 품목이다(없으면 맨 왼쪽). 나머지는 ``extra``
+    item_col = next((k for k in free if re.search("품목|품명", prof.header_norm(k))), None)
+    if item_col is None and free:
+        item_col = free[0]
+    for k in free:
+        roles[k] = "item" if k == item_col else "extra"
     colmap = plan["cols"]
     qty_cols = [c for (g, m), c in colmap.items() if m == "qty"]
     rows = []
+    track = SpanTrack(list(colmap.values()))
     for ri, rowc, texts in _carry_texts(prof, plan["lead"]):
         vals = {gm: rowc.get(c) for gm, c in colmap.items()}
-        if not any(c is not None and _cell_text(c) for c in vals.values()):
+        cov = track.step(ri, rowc)
+        if not any(c is not None and _cell_text(c) for c in vals.values()) and not cov:
             continue
         kind = row_kind_of(
             [
                 texts.get(k, "")
                 for k in plan["lead"]
-                if roles[k] in ("item", "orderer", "project", "extra")
+                if roles[k] in ("item", "orderer", "project", "extra", "order_date", "due_date")
             ]
         )
         r = _base_row(meta, prof, (section_key, table_idx), ctx)
         r.update(dict.fromkeys(ORDERBOOK_COLS))
         r.update(row_idx=ri, period_idx=0, row_kind=kind, fiscal_year=ctx["fy0"])
         r["n_src_cells"] = sum(1 for c in vals.values() if c is not None and _cell_text(c))
-        r["value_rowspan"] = max((c.get("rowspan") or 1) for c in vals.values() if c is not None)
+        own = [(c.get("rowspan") or 1) for c in vals.values() if c is not None]
+        r["value_rowspan"] = max(own) if own else max(cov.values())
         extras = []
         for k, role in roles.items():
             t = texts.get(k) or None
