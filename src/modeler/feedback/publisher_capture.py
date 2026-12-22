@@ -14,6 +14,7 @@ import sys
 from pathlib import Path
 
 from . import capture
+from . import publication_unit as units
 from .core import Batch, FeedbackError, canonical_bytes, read_json, require_hash, sha256_bytes
 
 SETTINGS_SCHEMA = "prediction-feedback-capture-settings.v1"
@@ -53,12 +54,16 @@ def _request(request: dict):
         raise FeedbackError("invalid publisher entry")
     entry = {key: entry[key] for key in _ENTRY_FIELDS if key in entry}
     entry["unit"] = unit
+    # The file policy belongs to the capture settings; the publisher does not declare one.
+    policy = units.policy_fields(settings)
+    entry.update(policy)
     require_hash(entry.get("commit"), length=40)
     checkout = request["config"]["checkout_dir"]
     if not isinstance(checkout, str) or not Path(checkout).is_absolute():
         raise FeedbackError("capture checkout must be absolute")
-    session = sha256_bytes(canonical_bytes({"epoch_id": epoch, "unit": unit}))
+    session = sha256_bytes(canonical_bytes({"epoch_id": epoch, "unit": unit, **policy}))
     config = {
+        **policy,
         "checkout_dir": checkout,
         "expected_remote_url": request["config"].get("expected_remote_url"),
         "branch": request["config"].get("branch"),

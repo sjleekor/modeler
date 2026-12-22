@@ -18,6 +18,7 @@ from pathlib import Path
 
 from modeler.reporting.markdown import parse_front_matter
 
+from . import publication_unit as units
 from .briefing import _UNIT_FILES
 from .core import (
     MAX_METADATA_BYTES,
@@ -64,6 +65,9 @@ def _unit_path(unit: str) -> str:
 
 
 def _settings(config: dict, entry: dict | None = None) -> tuple[Path, str]:
+    if entry is not None and units.policy(entry) != units.policy(config):
+        raise FeedbackError("capture entry publication policy mismatch")
+    units.policy(config)
     settings = config.get("feedback_capture")
     if not isinstance(settings, dict):
         raise FeedbackError("feedback_capture configuration is required")
@@ -106,7 +110,22 @@ def _load(root: Path, session: str) -> dict:
     require_hash(state.get("head_ref"))
     if type(state.get("sequence")) is not int or state["sequence"] < 0:
         raise FeedbackError("invalid capture sequence")
+    units.policy(state)
     return state
+
+
+def _policy_state(config: dict, state: dict) -> dict:
+    if units.policy(state) != units.policy(config):
+        raise FeedbackError("capture session publication policy mismatch")
+    return state
+
+
+def _failure(exc: Exception, previous: dict) -> dict:
+    """Failure reason. A policy session also keeps this package's own fixed message."""
+    fields = {"reason": type(exc).__name__}
+    if units.policy(previous) and isinstance(exc, FeedbackError):
+        fields["detail"] = str(exc)[:200]
+    return fields
 
 
 def _object(root: Path, ref: str) -> dict:
@@ -152,6 +171,7 @@ def _append(root: Path, session: str, previous: dict | None, record: dict, artif
         "sequence": previous["sequence"] + 1 if previous else 0,
         "previous_ref": previous["head_ref"] if previous else None,
         **_collector(),
+        **units.policy_fields(previous or record),
         **record,
     }
     for digest, raw in (artifacts or {}).items():
@@ -166,6 +186,7 @@ def _append(root: Path, session: str, previous: dict | None, record: dict, artif
         "session_id": session,
         "sequence": record["sequence"],
         "head_ref": ref,
+        **units.policy_fields(record),
     }
     _atomic(_state_path(root, session), canonical_bytes(state))
     return {**record, "capture_ref": ref}
@@ -248,6 +269,7 @@ def begin_session(
             None,
             {
                 "kind": "session_started",
+                **units.policy_fields(config),
                 "observed_at": started_at,
                 "started_at": started_at,
                 "unit": unit,
@@ -298,6 +320,12 @@ def _snapshot(entry: dict, unit: str, batch: Batch) -> tuple[dict, dict[str, dic
     explain_path = source_path(day / f"explain-{unit}.json", root=day)
     if explain_path.exists():
         read_bytes(explain_path, root=day, batch=batch)
+    if units.policy(entry):
+        # The screened list is judged separately (Z14). Keep its bytes when they exist; a
+        # missing or different file is that judgement's hold, not a publication gap.
+        screen_path = source_path(day / f"screen-{unit}.json", root=day)
+        if screen_path.exists():
+            read_bytes(screen_path, root=day, batch=batch)
     markdown = Path(entry.get("markdown_dir", day / "markdown"))
     raw = read_bytes(markdown / "manifest.json", root=markdown, batch=batch)
     manifest = json.loads(raw)
@@ -360,7 +388,8 @@ def _bound_unit(checkout: Path, commit: str, unit: str, entry: dict, batch: Batc
     """Hash the actual immutable unit, including revision-dependent front matter."""
     path = _unit_path(unit)
     tree = _git(checkout, "ls-tree", "-rlz", commit, "--", path + "/")
-    entries = []
+    policy = units.policy(entry)
+    entries, sizes = [], {}
     for item in tree.split(b"\0"):
         if not item:
             continue
@@ -370,21 +399,27 @@ def _bound_unit(checkout: Path, commit: str, unit: str, entry: dict, batch: Batc
         if (
             mode != b"100644"
             or kind != b"blob"
-            or name not in _UNIT_FILES
+            or (not policy and name not in _UNIT_FILES)
             or int(size) > MAX_METADATA_BYTES
         ):
             raise FeedbackError("capture git unit contains nonregular or nested files")
+        sizes[name] = int(size)
         entries.append((name, raw_path.decode("utf-8")))
-    if {name for name, _ in entries} != _UNIT_FILES:
+    if policy:
+        units.check_sizes(sizes)  # names and sizes, before any blob is read
+    elif {name for name, _ in entries} != _UNIT_FILES:
         raise FeedbackError("capture git unit file allowlist mismatch")
     files = {name: _git(checkout, "show", f"{commit}:{full}") for name, full in entries}
     digest = sha256_bytes(
         b"".join(f"{name}\0{sha256_bytes(files[name])}\n".encode() for name in sorted(files))
     )
+    if policy:
+        units.inventory(files)
     revisions = set()
     for name, raw in files.items():
-        meta, _ = parse_front_matter(raw.decode("utf-8"))
-        if (
+        markdown = not policy or units.is_markdown(name)  # charts carry no front matter
+        meta = parse_front_matter(raw.decode("utf-8"))[0] if markdown else None
+        if markdown and (
             not meta
             or meta.get("schema") != "stock-reports.v1"
             or meta.get("unit") != unit
@@ -393,10 +428,11 @@ def _bound_unit(checkout: Path, commit: str, unit: str, entry: dict, batch: Batc
             or meta["source"].get("release") != entry["release"]
         ):
             raise FeedbackError("capture git unit source binding mismatch")
-        revision = meta.get("revision")
-        if type(revision) is not int or revision < 1:
-            raise FeedbackError("capture git unit revision invalid")
-        revisions.add(revision)
+        if markdown:
+            revision = meta.get("revision")
+            if type(revision) is not int or revision < 1:
+                raise FeedbackError("capture git unit revision invalid")
+            revisions.add(revision)
         artifact_hash = sha256_bytes(raw)
         batch.artifacts[artifact_hash] = raw
         batch.sources.append(
@@ -412,6 +448,12 @@ def _bound_unit(checkout: Path, commit: str, unit: str, entry: dict, batch: Batc
     return digest, (next(iter(revisions)), digest, files)
 
 
+def _inventory_fields(entry: dict, files: dict[str, bytes]) -> dict:
+    if not units.policy(entry):
+        return {}
+    return {**units.policy_fields(entry), units.INVENTORY_FIELD: units.inventory(files)}
+
+
 def record_intent(
     config: dict,
     entry: dict,
@@ -424,7 +466,7 @@ def record_intent(
     require_timestamp(observation_started_at)
     require_hash(previous_remote_head, length=40)
     with _writer(root):
-        previous = _load(root, session)
+        previous = _policy_state(config, _load(root, session))
         try:
             unit = _unit(entry.get("unit") or Path(entry["run_dir"]).name)
             commit = require_hash(entry.get("commit"), length=40)
@@ -438,6 +480,7 @@ def record_intent(
                 raise FeedbackError("capture sources changed during intent")
             fields = {
                 "kind": "publication_intent",
+                **_inventory_fields(entry, bound[2]),
                 "observed_at": observation_started_at,
                 "unit": unit,
                 "report_sha256": entry["report_sha256"],
@@ -458,7 +501,7 @@ def record_intent(
                 {
                     "kind": "intent_failed",
                     "observed_at": _now(),
-                    "reason": type(exc).__name__,
+                    **_failure(exc, previous),
                     "unit": Path(entry.get("run_dir", "unknown")).name,
                 },
             )
@@ -505,6 +548,7 @@ def _capture(config, entry, commit, verified_by, baseline_evidence, producer_sco
         raise FeedbackError("capture sources changed during capture")
     record = {
         "kind": "publication_captured",
+        **_inventory_fields(entry, bound[2]),
         "observed_at": _now(),
         "verified_by": verified_by,
         "unit": unit,
@@ -551,7 +595,7 @@ def capture_published(
     """
     root, session = _settings(config, entry)
     with _writer(root):
-        previous = _load(root, session)
+        previous = _policy_state(config, _load(root, session))
         try:
             record, artifacts = _capture(
                 config, dict(entry), commit, verified_by, baseline_evidence, producer_scope
@@ -569,6 +613,7 @@ def capture_published(
                             "invocation_id",
                             "release",
                             "unit_sha256",
+                            units.INVENTORY_FIELD,
                         )
                     )
                     or intent.get("intended_commit") != commit
@@ -586,7 +631,7 @@ def capture_published(
                 {
                     "kind": "capture_failed",
                     "observed_at": _now(),
-                    "reason": type(exc).__name__,
+                    **_failure(exc, previous),
                     "unit": Path(entry.get("run_dir", "unknown")).name,
                 },
             )
@@ -594,10 +639,33 @@ def capture_published(
         return _append(root, session, previous, record, artifacts)
 
 
+def unit_sources(record: dict) -> dict[str, dict]:
+    """Unit files of a policy record, checked against its inventory without opening evidence."""
+    if not units.policy(record) or record.get("kind") not in units.PUBLICATION_KINDS:
+        return {}
+    expected = units.names(record)
+    commit = require_hash(record.get("reports_commit", record.get("intended_commit")), length=40)
+    prefix = f"git:{commit}:{_unit_path(_unit(record.get('unit')))}/"
+    files = {}
+    for source in record.get("sources", []):
+        path = source.get("path")
+        if not isinstance(path, str) or not path.startswith("git:"):
+            continue
+        name = path[len(prefix) :]
+        if not path.startswith(prefix) or name not in expected or name in files:
+            raise FeedbackError("capture source is outside the publication inventory")
+        if source.get("sha256") != record[units.INVENTORY_FIELD][name]["sha256"]:
+            raise FeedbackError("capture source inventory hash mismatch")
+        files[name] = source
+    if set(files) != expected:
+        raise FeedbackError("capture source inventory is incomplete")
+    return files
+
+
 def read_capture(config: dict, capture_ref: str | None = None) -> dict:
     """Read only committed chain records; reject orphan/uncommitted object refs."""
     root, session = _settings(config)
-    state = _load(root, session)
+    state = _policy_state(config, _load(root, session))
     ref = state["head_ref"]
     sequence = state["sequence"]
     records = []
@@ -605,6 +673,9 @@ def read_capture(config: dict, capture_ref: str | None = None) -> dict:
         record = _object(root, ref)
         if record.get("sequence") != sequence or record.get("session_id") != session:
             raise FeedbackError("capture chain discontinuity")
+        if units.policy(record) != units.policy(state):
+            raise FeedbackError("capture chain publication policy mismatch")
+        unit_sources(record)
         records.append({**record, "capture_ref": ref})
         ref = record.get("previous_ref")
         sequence -= 1
@@ -627,6 +698,9 @@ def read_capture(config: dict, capture_ref: str | None = None) -> dict:
         if sha256_bytes(raw) != digest:
             raise FeedbackError("capture evidence hash mismatch")
         artifacts[digest] = raw
+    files = unit_sources(result)
+    if files:
+        units.validate({name: artifacts[s["sha256"]] for name, s in files.items()}, result)
     return {**result, "artifacts": artifacts}
 
 
