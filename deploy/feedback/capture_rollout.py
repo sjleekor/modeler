@@ -18,6 +18,7 @@ import argparse
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -77,6 +78,14 @@ def sha(raw: bytes) -> str:
 
 def dump(value) -> bytes:
     return (json.dumps(value, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode()
+
+
+def say(*parts) -> None:
+    """Progress text only: a closed SSH output must not stop a rollback."""
+    try:
+        print(*parts, flush=True)
+    except OSError:
+        pass
 
 
 def write(path: Path, raw: bytes, mode: int = 0o440) -> None:
@@ -188,12 +197,16 @@ class Rollout:
                 found.append(f"{name} differs from the value read on 2026-12-23")
         return found
 
-    def installed(self) -> tuple[Path, dict]:
+    def record(self) -> tuple[Path, dict]:
+        """Where the install put the code. The rollback needs only this, not intact files."""
         record = self.root / "config/installed.json"
         if not record.is_file():
             raise RolloutError("nothing is installed")
         value = json.loads(record.read_bytes())
-        code = self.root / "releases" / value["release"]
+        return self.root / "releases" / value["release"], value
+
+    def installed(self) -> tuple[Path, dict]:
+        code, value = self.record()
         for name, digest in value["files"].items():
             if sha((code / name).read_bytes()) != digest:
                 raise RolloutError(f"installed file changed: {name}")
@@ -281,6 +294,8 @@ class Rollout:
         now = datetime.now(KST)
         if now.strftime("%H:%M") >= "22:45":
             raise RolloutError("no changes after 22:45 KST")
+        if now.weekday() < 5 and "09:00" <= now.strftime("%H:%M") < "11:00":
+            raise RolloutError("no changes on weekdays 09:00-11:00 KST (select, run, monitors)")
         if busy := [j for j in api.active() if "Briefing" in j or "briefing" in j]:
             raise RolloutError(f"briefing job is running: {busy}")
 
@@ -308,22 +323,36 @@ class Rollout:
         backup = self.root / "backup" / f"events-{stamp}.json"
         write(backup, dump(events))
         print(f"backup -> {backup}")
-        self.set_enabled(True)
+        stops = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
+
+        def stopped(sig, _frame):
+            raise RolloutError(f"stopped by signal {sig}")
+
+        previous = {sig: signal.signal(sig, stopped) for sig in stops}
         try:
+            self.set_enabled(True)
             for name in EVENTS:
                 script = capture_script(name, self.serving, self.settings, code)
                 api.set_script(events[name], script)
-                print(f"{name}: capture")
-        except RolloutError as exc:
-            print(f"FAILED {exc}; putting the original scripts back", file=sys.stderr)
+                print(f"{name}: capture", flush=True)
+        except BaseException as exc:  # whatever stops it, no event may stay half changed
+            for sig in stops:
+                signal.signal(sig, signal.SIG_IGN)
+            say(f"FAILED {type(exc).__name__}: {exc}; putting the original scripts back")
             self.restore(api, code)
             raise
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
         return 0
 
     def restore(self, api: Cronicle, code: Path) -> None:
-        """Restore every event that holds our script. Stop the capture even if one call fails."""
-        self.set_enabled(False)
+        """Restore every event that holds our script. One failure does not stop the others."""
         failed = []
+        try:
+            self.set_enabled(False)
+        except (OSError, ValueError, KeyError) as exc:
+            failed.append(f"SETTINGS MAY STILL BE ON: {type(exc).__name__}: {exc}")
         for name in EVENTS:
             try:
                 event = api.call("get_event", f"?id={name}")["event"]
@@ -332,17 +361,21 @@ class Rollout:
                     api.set_script(event, original_script(name, self.serving))
                 elif state == "unknown":
                     raise RolloutError("script was changed by someone else; left as it is")
-                print(f"{name}: original")
-            except RolloutError as exc:
-                failed.append(f"{name}: {exc}")
+                say(f"{name}: original")
+            except (RolloutError, OSError, ValueError, KeyError) as exc:
+                failed.append(f"{name}: {type(exc).__name__}: {exc}")
         if failed:
-            raise RolloutError("settings are off, but check these events: " + "; ".join(failed))
+            raise RolloutError("not everything was restored: " + "; ".join(failed))
 
     def disable(self) -> int:
-        code, _ = self.installed()
+        """The settings go off before anything that can fail: install files, key, Cronicle."""
+        if self.apply and self.settings.is_file():
+            self.set_enabled(False)
+            say("settings: off (no new capture starts)")
+        code, _ = self.record()
         api = self.cronicle()
-        print("settings -> disabled; events ->", self.state(api.events(), code))
         if not self.apply:
+            print("settings -> disabled; events now:", self.state(api.events(), code))
             return self.dry()
         self.restore(api, code)
         return 0

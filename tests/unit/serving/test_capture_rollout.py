@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import subprocess
+import sys
 import threading
 from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
@@ -40,7 +41,7 @@ class FakeCronicle(HTTPServer):
             }
             for name in ro.EVENTS
         }
-        self.jobs, self.updates, self.fail_at = {}, 0, None
+        self.jobs, self.updates, self.fail_at, self.broken = {}, 0, None, False
 
     @property
     def url(self):
@@ -59,6 +60,8 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def do_GET(self):
+        if self.server.broken:
+            return self.send_error(503)
         if self.headers["X-API-Key"] != "synthetic":
             return self.reply({"code": "api", "description": "bad key"})
         if "get_active_jobs" in self.path:
@@ -204,6 +207,112 @@ def test_disable_leaves_a_foreign_change_and_still_stops_the_capture(world):
     now = _scripts(world)
     assert now.pop(ro.EVENTS[2]) == foreign
     assert all("FEEDBACK" not in script for script in now.values())
+
+
+@pytest.mark.parametrize("trouble", ["cronicle_down", "no_key", "stray_file", "changed_file"])
+def test_disable_always_stops_the_capture_first(world, trouble):
+    """The rollback must not wait for Cronicle or for a clean install."""
+    before = _scripts(world)
+    _install(world)
+    assert world.run("enable", "--apply") == 0
+    code = next((world.root / "releases").iterdir())
+    if trouble == "cronicle_down":
+        world.broken = True
+    elif trouble == "stray_file":
+        ro.write(code / "src/modeler/__pycache__/x.pyc", b"x")
+    elif trouble == "changed_file":
+        ro.write(code / ro.FILES[3], b"changed\n")
+    status = world.run("disable", "--apply", key="" if trouble == "no_key" else "synthetic")
+    assert _enabled(world) is False
+    if trouble in ("cronicle_down", "no_key"):
+        assert status == 1
+        world.broken = False
+        assert world.run("disable", "--apply") == 0  # the second try finishes the events
+    else:
+        assert status == 0
+    assert _scripts(world) == before
+
+
+@pytest.mark.parametrize("error", [KeyboardInterrupt, BrokenPipeError, KeyError])
+def test_an_interrupted_enable_restores_the_events(world, monkeypatch, error):
+    """Ctrl-C, a lost SSH output or an odd reply in the middle leaves nothing half done."""
+    before = _scripts(world)
+    _install(world)
+    real, calls = ro.Cronicle.set_script, []
+
+    def flaky(self, event, script):
+        real(self, event, script)
+        calls.append(event["id"])
+        if len(calls) == 3:
+            raise error("synthetic")
+
+    monkeypatch.setattr(ro.Cronicle, "set_script", flaky)
+    try:
+        assert world.run("enable", "--apply") == 1
+    except KeyboardInterrupt:
+        pass
+    assert _scripts(world) == before and _enabled(world) is False
+
+
+@pytest.mark.parametrize("how", ["SIGHUP", "SIGTERM", "SIGINT", "closed_output"])
+def test_a_lost_connection_in_a_real_process_restores_the_events(world, tmp_path, how):
+    """The same script in its own process, hit after the second event was changed."""
+    before = _scripts(world)
+    _install(world)
+    stub = tmp_path / "stub.py"
+    stub.write_text(
+        "import datetime, importlib.util, os, signal, sys\n"
+        f"spec = importlib.util.spec_from_file_location('ro', {str(SOURCE)!r})\n"
+        "ro = importlib.util.module_from_spec(spec); spec.loader.exec_module(ro)\n"
+        f"ro.EXPECTED = {ro.EXPECTED!r}\n"
+        "class Noon(datetime.datetime):\n"
+        "    now = classmethod(lambda c, tz=None: c(2026, 12, 25, 13, 0, tzinfo=tz))\n"
+        "ro.datetime = Noon\n"
+        "real, seen = ro.Cronicle.set_script, []\n"
+        "def hit(self, event, script):\n"
+        "    real(self, event, script); seen.append(1)\n"
+        "    if len(seen) == 2:\n"
+        f"        how = {how!r}\n"
+        "        if how == 'closed_output':\n"
+        "            r, w = os.pipe(); os.close(r); os.dup2(w, 1)\n"
+        "        else:\n"
+        "            os.kill(os.getpid(), getattr(signal, how))\n"
+        "ro.Cronicle.set_script = hit\n"
+        "sys.exit(ro.main(sys.argv[1:]))\n"
+    )
+    base = ["--serving", str(world.serving), "--feedback", str(world.root), "--api", world.url]
+    done = subprocess.run(
+        [sys.executable, "-I", str(stub), "enable", *base, "--apply"],
+        input="synthetic\n",
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert done.returncode != 0
+    assert world.updates == 4  # two events changed, the same two put back
+    assert _scripts(world) == before and _enabled(world) is False
+
+
+def test_disable_finishes_a_half_enabled_state(world):
+    """A killed enable leaves a mix of scripts; enable refuses it and disable clears it."""
+    before = _scripts(world)
+    _install(world)
+    assert world.run("enable", "--apply") == 0
+    for name in ro.EVENTS[2:]:
+        world.events[name]["params"]["script"] = before[name]
+    assert world.run("enable", "--apply") == 1
+    assert world.run("disable", "--apply") == 0
+    assert _scripts(world) == before and _enabled(world) is False
+
+
+@pytest.mark.parametrize(
+    ("moment", "status"),
+    [((2026, 12, 28, 10, 5), 1), ((2026, 12, 28, 11, 0), 0), ((2026, 12, 26, 10, 5), 0)],
+)
+def test_enable_stays_out_of_the_weekday_briefing_window(world, monkeypatch, moment, status):
+    _install(world)
+    monkeypatch.setattr(Noon, "now", classmethod(lambda c, tz=None: c(*moment, tzinfo=tz)))
+    assert world.run("enable", "--apply") == status
 
 
 def test_enable_refuses_unsafe_states(world, monkeypatch):
