@@ -19,6 +19,7 @@ from tempfile import TemporaryDirectory
 from typing import Any
 
 from modeler.feedback import capture, captured
+from modeler.feedback import publication_unit as units
 from modeler.feedback.core import (
     MAX_METADATA_BYTES,
     FeedbackError,
@@ -76,12 +77,17 @@ def _sources(record: dict) -> dict[str, dict]:
         "markdown/manifest.json",
         *capture._SIDES,
     }
+    unit_files = capture._UNIT_FILES
+    if units.policy(record):
+        unit_files = units.names(record)
+        capture.unit_sources(record)
+        ordinary.add(f"screen-{day}.json")
     required = {
         f"report-{day}.json",
         "run-state.json",
         "coordinator-inference.json",
         "markdown/manifest.json",
-        *(prefix + name for name in capture._UNIT_FILES),
+        *(prefix + name for name in unit_files),
     }
     output = {}
     for source in sources:
@@ -89,7 +95,7 @@ def _sources(record: dict) -> dict[str, dict]:
         path = source.get("path")
         git_source = isinstance(path, str) and path.startswith(prefix)
         allowed = (isinstance(path, str) and path in ordinary) or (
-            git_source and path[len(prefix) :] in capture._UNIT_FILES
+            git_source and path[len(prefix) :] in unit_files
         )
         if not allowed:
             raise FeedbackError("capture source path is outside the fixed publication allowlist")
@@ -119,7 +125,7 @@ def _chain(session: dict, seen_refs: set[str]) -> dict[str, list[dict]]:
     if not isinstance(session_id, str) or not _SESSION.fullmatch(session_id):
         raise FeedbackError("invalid capture session id")
     state = _object(session.get("state"), "capture state")
-    if set(state) != {"schema", "session_id", "sequence", "head_ref"}:
+    if set(state) != {"schema", "session_id", "sequence", "head_ref", *units.policy_fields(state)}:
         raise FeedbackError("invalid capture state schema")
     if state.get("schema") != capture.SCHEMA or state.get("session_id") != session_id:
         raise FeedbackError("capture state identity mismatch")
@@ -145,6 +151,8 @@ def _chain(session: dict, seen_refs: set[str]) -> dict[str, list[dict]]:
             or record.get("previous_ref") != previous
         ):
             raise FeedbackError("capture chain discontinuity")
+        if units.policy(record) != units.policy(state):
+            raise FeedbackError("capture chain publication policy mismatch")
         if record.get("kind") not in _KINDS:
             raise FeedbackError("unknown capture record kind")
         if (sequence == 0) != (record["kind"] == "session_started"):
@@ -226,6 +234,10 @@ def _validate(
             ):
                 raise FeedbackError("capture evidence length mismatch")
             decoded[digest] = raw
+        for record in session["records"]:
+            files = capture.unit_sources(record)
+            if files:
+                units.validate({name: decoded[s["sha256"]] for name, s in files.items()}, record)
         output.append((session, decoded))
     return output
 
@@ -347,6 +359,7 @@ def _event(
     rows.sort(key=lambda row: row["rank"])
     return {
         "kind": "publication",
+        **units.declaration(publication),
         "market": "KR",
         "model_id": model.get("model_id"),
         "model_version": model.get("model_version"),
@@ -410,7 +423,8 @@ def normalize_publications(
         root = Path(temporary).resolve()
         for session, artifacts in validated:
             config = {
-                "feedback_capture": {"output_root": str(root), "session_id": session["session_id"]}
+                **units.policy_fields(session["state"]),
+                "feedback_capture": {"output_root": str(root), "session_id": session["session_id"]},
             }
             for record in session["records"]:
                 raw = canonical_bytes(

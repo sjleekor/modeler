@@ -1,0 +1,16 @@
+{
+  "schema": "prediction-feedback-capture-settings.v1",
+  "enabled": false,
+  "epoch_id": "kr-v1-capture-20261225",
+  "output_root": "/home/whi/data/stock_data/kr/output/prediction_feedback/captures",
+  "publication_unit_policy": "markdown-macro-svg.v1",
+  "producer_scope": {
+    "reviewed": true,
+    "registry_complete": true,
+    "controlled_epoch": true,
+    "registry_sha256": "afa81780b3d6dc97ecf8a19e4c5a0a6498d2ab485a54de3659cf8919d6a2bf6d",
+    "producers": [
+      "reports-publisher"
+    ]
+  }
+}

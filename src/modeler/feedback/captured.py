@@ -13,6 +13,7 @@ from pathlib import Path
 from modeler.reporting.markdown import parse_front_matter
 
 from . import capture
+from . import publication_unit as units
 from .briefing import (
     ADAPTER_VERSION,
     _adapt_predictions,
@@ -47,11 +48,15 @@ def session_config(settings_path: Path, day: str) -> dict:
     epoch = settings.get("epoch_id")
     if not isinstance(epoch, str) or not epoch or len(epoch) > 128:
         raise FeedbackError("invalid capture epoch")
+    policy = units.policy_fields(settings)
     config = {
+        **policy,
         "feedback_capture": {
             "output_root": settings["output_root"],
-            "session_id": sha256_bytes(canonical_bytes({"epoch_id": epoch, "unit": day})),
-        }
+            "session_id": sha256_bytes(
+                canonical_bytes({"epoch_id": epoch, "unit": day, **policy})
+            ),
+        },
     }
     capture._settings(config)
     return config
@@ -96,7 +101,12 @@ def _adapt(config, record, coverage, observed_at):
         if not name.startswith("git:")
         and name.endswith(".json")
         and name
-        not in {f"report-{day}.json", f"explain-{day}.json", "coordinator-publication.json"}
+        not in {
+            f"report-{day}.json",
+            f"explain-{day}.json",
+            f"screen-{day}.json",
+            "coordinator-publication.json",
+        }
     }
     invocation = _invocation(report, sides, report_hash, day, batch)
     if invocation != record["invocation_id"]:
@@ -120,14 +130,16 @@ def _adapt(config, record, coverage, observed_at):
     )
     prefix = f"git:{record['reports_commit']}:{capture._unit_path(day)}/"
     files = {name[len(prefix) :]: raw(name) for name in sources if name.startswith(prefix)}
-    if set(files) != capture._UNIT_FILES:
+    if set(files) != (units.names(record) if units.policy(record) else capture._UNIT_FILES):
         raise FeedbackError("captured git file inventory mismatch")
     unit_hash = sha256_bytes(
         b"".join(f"{name}\0{sha256_bytes(files[name])}\n".encode() for name in sorted(files))
     )
     if unit_hash != record["unit_sha256"]:
         raise FeedbackError("captured git unit hash mismatch")
-    for content in files.values():
+    for name, content in files.items():
+        if units.policy(record) and not units.is_markdown(name):
+            continue
         meta, _ = parse_front_matter(content.decode("utf-8"))
         if (
             meta.get("unit") != day
@@ -162,6 +174,7 @@ def _adapt(config, record, coverage, observed_at):
             "reports_commit",
         )
     }
+    binding.update(units.declaration(record))
     publication = {
         **binding,
         "publication_ref": identity("publication", {"binding": binding}),

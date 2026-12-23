@@ -1,0 +1,115 @@
+{
+  "schema": "prediction-feedback-producer-registry.v1",
+  "status": "approved",
+  "drafted_at": "2026-12-23",
+  "repository": "sjleekor/stock_reports",
+  "branch": "main",
+  "unit_path": "reports/daily-briefing/",
+  "producers": [
+    {
+      "id": "reports-publisher",
+      "host": "sj2-server",
+      "entry": "market_briefing_run (Cronicle, weekdays 10:00)",
+      "creates_units": true,
+      "capture": "environment variables on the event",
+      "credential": "repository deploy key"
+    },
+    {
+      "id": "reports-publisher-monitor",
+      "host": "sj2-server",
+      "entry": "market_briefing_monitor_1015, _1017, _1022, _1032 (Cronicle, weekdays)",
+      "creates_units": true,
+      "capture": "environment variables on each event",
+      "credential": "repository deploy key"
+    },
+    {
+      "id": "reports-publisher-manual-correction",
+      "host": "sj2-server",
+      "entry": "publish_reports.py run by hand (--correct)",
+      "creates_units": true,
+      "capture": "only when both variables are exported in that shell; otherwise the day awaits coverage",
+      "credential": "repository deploy key"
+    }
+  ],
+  "non_unit_paths": [
+    {
+      "id": "mac-clone",
+      "entry": "release patches (CONVENTIONS, glossary, model cards)",
+      "creates_units": false,
+      "rule": "never writes unit files; not between 09:00 and 11:00 on weekdays; each push is logged"
+    },
+    {
+      "id": "claude-docker-container",
+      "entry": "Mac container cc with its own account SSH key (registered 2026-12-23)",
+      "creates_units": false,
+      "rule": "same as mac-clone"
+    },
+    {
+      "id": "owner-ui-api",
+      "entry": "GitHub web or API as the owner",
+      "creates_units": false,
+      "rule": "administrative exception; a change found later is recorded as a gap"
+    }
+  ],
+  "reviewed_at": "2026-12-23T22:11:46+09:00",
+  "credentials": [
+    {
+      "kind": "deploy key",
+      "access": "read/write",
+      "count": 1,
+      "used_by": "sj2-server publisher",
+      "fingerprint_matches_server": true
+    },
+    {
+      "kind": "account SSH key",
+      "label": "mac",
+      "fingerprint_suffix": "19c",
+      "last_used": "2026-09-23",
+      "note": "last used before the first commit of this repository (2026-10-06)"
+    },
+    {
+      "kind": "account SSH key",
+      "label": "mac whi",
+      "fingerprint_suffix": "6CY",
+      "last_used": "2026-12-16",
+      "used_by": "mac-clone"
+    },
+    {
+      "kind": "account SSH key",
+      "label": "claude-docker",
+      "fingerprint_suffix": "wLI",
+      "last_used": "2026-12-23",
+      "used_by": "claude-docker-container"
+    },
+    {
+      "kind": "OAuth app",
+      "label": "GitHub CLI",
+      "last_used": "within a week of 2026-12-23",
+      "used_by": "mac-clone",
+      "note": "owner's own login; same rule as mac-clone"
+    }
+  ],
+  "collaborators": [],
+  "tokens": {
+    "fine_grained": 0,
+    "classic": 0
+  },
+  "apps": {
+    "installed_github_apps": 0,
+    "authorized_oauth_apps": [
+      "GitHub CLI"
+    ]
+  },
+  "credentials_source": "repository owner, GitHub settings pages, 2026-12-23",
+  "history_check": {
+    "checked_at": "2026-12-23",
+    "head": "c263862",
+    "commits": 71,
+    "result": "every unit commit since 2026-10-07 was pushed from the sj2-server checkout (its reflog); the Mac pushed 11 unit commits on 2026-10-06, before operation, and four document-only commits (3bf098b, 4b25996, fd8b0ef, b99caa9)"
+  },
+  "approved_by": "repository owner",
+  "review_again_when": [
+    "a key, token, app or collaborator is added",
+    "a unit file is changed outside the sj2-server publisher"
+  ]
+}
