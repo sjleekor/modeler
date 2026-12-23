@@ -521,6 +521,9 @@ def test_cli_has_no_sealed_open_subcommand():
                     names.append(a.value)
     # "sealed" (2026-11-03, main session request) is the one-shot verdict runner: it checks the
     # chosen spec and the F4 digest before it opens the seal itself, in one process.
-    # There is still no bare open/seal/confirm subcommand.
-    bad = [x for x in names if re.search(r"seal|open|confirm", x, re.I) and x != "sealed"]
+    # "confirm" (2026-12-24) is the confirm-cell runner planned in 03_result.md 5.1 (user decision
+    # 2026-12-20): same order of checks, and it opens only with --open-seal.
+    # There is still no bare open/seal subcommand.
+    allowed = {"sealed", "confirm"}
+    bad = [x for x in names if re.search(r"seal|open|confirm", x, re.I) and x not in allowed]
     assert not bad, bad

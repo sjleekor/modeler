@@ -130,6 +130,8 @@ def _label_digest(
     receipts: pd.DataFrame,
     dates: tuple[date, ...],
     target: str,
+    *,
+    received_by: date | None = None,
 ) -> dict[str, Any]:
     metric, horizon = labels.TARGETS[target]
     anchor = _anchor_rows(feats, dates)[ANCHOR_COLS].reset_index(drop=True)
@@ -139,7 +141,12 @@ def _label_digest(
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
             r2 = labels.load_label_rows(
-                paths, decision_dates=dates, grant=g, horizon=horizon, metrics=(metric,)
+                paths,
+                decision_dates=dates,
+                grant=g,
+                horizon=horizon,
+                metrics=(metric,),
+                received_by=received_by,
             )
             df = labels.build_labels(
                 r2, anchor, receipts, decision_dates=dates, grant=g, target=target

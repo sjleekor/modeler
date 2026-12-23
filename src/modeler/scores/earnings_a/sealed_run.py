@@ -302,7 +302,9 @@ def _load_labels(
     return lab, r2
 
 
-def _reason_table(ctx: Ctx) -> pd.DataFrame:
+def _reason_table(
+    ctx: Ctx, *, snapshot: str = SNAPSHOT, raw_max_date: str = RAW_MAX_DATE
+) -> pd.DataFrame:
     metric, horizon = labels.TARGETS["oi_y1"]
     dates = ctx.mode.decision_dates
     sub = digest._anchor_rows(ctx.feats, dates)
@@ -326,8 +328,8 @@ def _reason_table(ctx: Ctx) -> pd.DataFrame:
             ctx.stock_master,
             ctx.last_trade,
             run_at=ctx.run_at,
-            source_snapshot=SNAPSHOT,
-            raw_max_date=date.fromisoformat(RAW_MAX_DATE),
+            source_snapshot=snapshot,
+            raw_max_date=date.fromisoformat(raw_max_date),
             metric=metric,
         )
     return df

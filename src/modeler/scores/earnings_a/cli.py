@@ -3,6 +3,9 @@
 Stage 2: ``stage2-check``, ``stage2-repro`` (DEV grant only), ``stage2-past`` (opens STAGE2_PAST once),
 ``stage2-forward --decision-date D`` (opens FORWARD for D), ``stage2-score --meta FILE...``.
 
+Confirm cells (7.4): ``confirm --round N`` with exactly one of ``--dry-run-dev`` (DEV grant) and
+``--open-seal`` (opens CONFIRM_RUN for that round's dates).
+
 stdout carries only the output directory and the manifest path. Errors go to stderr.
 F4 refuses a dirty ``earnings_a`` tree unless ``--rehearsal`` (then the manifest kind says so).
 """
@@ -167,6 +170,13 @@ def main(argv: list[str] | None = None) -> int:
     ps = sub.add_parser("sealed")
     ps.add_argument("--out")
     ps.add_argument("--dry-run-dev", action="store_true")
+    pc = sub.add_parser("confirm")
+    pc.add_argument("--out")
+    pc.add_argument("--round", type=int, required=True)
+    pc.add_argument("--inputs", help="default: <out_root>/confirm_inputs_<snapshot>")
+    how = pc.add_mutually_exclusive_group(required=True)
+    how.add_argument("--dry-run-dev", action="store_true")
+    how.add_argument("--open-seal", action="store_true")
     sub.add_parser("stage2-check").add_argument("--out")
     sub.add_parser("stage2-repro")
     for name in ("stage2-past", "stage2-forward"):
@@ -183,6 +193,18 @@ def main(argv: list[str] | None = None) -> int:
     paths = P.DataPaths.resolve()
     if args.cmd == "stage2-repro":
         sys.stdout.write(run_stage2_repro(paths) + "\n")
+        return 0
+    if args.cmd == "confirm":
+        from modeler.scores.earnings_a import confirm_run
+
+        out_dir, mpath = confirm_run.run_confirm(
+            paths,
+            round_no=args.round,
+            dry_run_dev=not args.open_seal,
+            inputs_dir=args.inputs,
+            out=args.out,
+        )
+        sys.stdout.write(f"{out_dir}\n{mpath}\n")
         return 0
     if args.cmd.startswith("stage2-"):
         out_dir, mpath = run_stage2_cmd(paths, args)

@@ -234,17 +234,34 @@ def open_seal(
     ledger_path: str | Path,
     allow_reopen: bool = False,
     git_runner: GitRunner | None = None,
+    scored_dates: Sequence[date] | None = None,
 ) -> dict[str, Any]:
     """Verify the freeze tag, check the ledger, append and return an open record.
 
     ``SEALED_RUN``/``CONFIRM_RUN`` need tag ``earnings-a-frozen``; ``STAGE2_PAST`` needs
     ``earnings-a2-frozen``. Each phase opens once unless ``allow_reopen`` (recorded).
+
+    ``scored_dates`` (``CONFIRM_RUN`` only) names the CONFIRM dates this opening scores: they go
+    into the record (read by :func:`covered_confirm_dates`) and the grant allows no other CONFIRM
+    date. A date already scored by an earlier record is refused.
     """
     if phase not in _OPEN_TAGS:
         raise SealViolation(
             f"open_seal applies to SEALED_RUN/CONFIRM_RUN/STAGE2_PAST, not {phase.value}"
         )
     tag = _OPEN_TAGS[phase]
+    scored = None
+    if scored_dates is not None:
+        if phase is not Phase.CONFIRM_RUN:
+            raise SealViolation("scored_dates applies to CONFIRM_RUN only")
+        scored = tuple(sorted({_to_date(d) for d in scored_dates}))
+        bad = [d for d in scored if d not in set(CONFIRM_DATES)]
+        done = [d for d in scored if d in set(covered_confirm_dates(ledger_path))]
+        if not scored or bad or done:
+            raise SealViolation(
+                "scored_dates must be CONFIRM dates not scored before; refused: "
+                + (", ".join(d.isoformat() for d in (*bad, *done)) or "empty")
+            )
     repo = Path(repo_dir)
     run = git_runner or _subprocess_runner(repo)
     tag_commit, head = _check_tag(run, repo, tag)
@@ -262,6 +279,8 @@ def open_seal(
         "head_commit": head,
         "reopen": bool(prior),
     }
+    if scored is not None:
+        record["scored_dates"] = [d.isoformat() for d in scored]
     _append_ledger(ledger, record)
     return record
 
@@ -366,6 +385,11 @@ class SealGrant:
     def allowed_dates(self) -> tuple[date, ...]:
         if self.phase is Phase.FORWARD:
             return tuple(date.fromisoformat(x) for x in (self.record or {})["allowed_dates"])
+        scored = (self.record or {}).get("scored_dates")
+        if self.phase is Phase.CONFIRM_RUN and scored is not None:
+            return (
+                DEV_DATES + GAP_DATES + SEALED_DATES + tuple(date.fromisoformat(x) for x in scored)
+            )
         return allowed_decision_dates(self.phase)
 
 
@@ -429,6 +453,7 @@ def open_seal_grant(
     ledger_path: str | Path,
     allow_reopen: bool = False,
     git_runner: GitRunner | None = None,
+    scored_dates: Sequence[date] | None = None,
 ) -> SealGrant:
     record = open_seal(
         phase,
@@ -436,6 +461,7 @@ def open_seal_grant(
         ledger_path=ledger_path,
         allow_reopen=allow_reopen,
         git_runner=git_runner,
+        scored_dates=scored_dates,
     )
     return _mint(SealGrant, phase, record)
 

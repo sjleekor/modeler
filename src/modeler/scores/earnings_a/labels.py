@@ -62,11 +62,20 @@ def _isnone(v) -> bool:
 # ---------------------------------------------------------------------------
 
 
-def _read_r2(paths: DataPaths, metrics: tuple[str, ...], lo: int, hi: int) -> pd.DataFrame:
+def _read_r2(
+    paths: DataPaths,
+    metrics: tuple[str, ...],
+    lo: int,
+    hi: int,
+    received_by: date | None = None,
+) -> pd.DataFrame:
     con = duckdb.connect(":memory:")
     try:
         con.execute("SET disabled_optimizers='statistics_propagation'")
         mlist = ", ".join(_quote(m) for m in metrics)
+        cut = ""
+        if received_by is not None:
+            cut = f"AND (rcept_no IS NULL OR left(rcept_no, 8) <= '{received_by:%Y%m%d}')"
         sql = f"""
             SELECT ticker, corp_code, metric_code, fs_basis,
                    statement_period_end,
@@ -79,6 +88,7 @@ def _read_r2(paths: DataPaths, metrics: tuple[str, ...], lo: int, hi: int) -> pd
               AND fs_basis IN ('CFS', 'OFS')
               AND (year(statement_period_end) * 12 + month(statement_period_end) - 1)
                   BETWEEN {int(lo)} AND {int(hi)}
+              {cut}
         """
         df = con.execute(sql).fetchdf()
     finally:
@@ -97,8 +107,13 @@ def load_label_rows(
     grant,
     horizon: int = 1,
     metrics: tuple[str, ...] = ("operating_income", "operating_cash_flow", "total_assets"),
+    received_by: date | None = None,
 ) -> pd.DataFrame:
-    """Read r2 rows whose period end falls in the target window of ``decision_dates``."""
+    """Read r2 rows whose period end falls in the target window of ``decision_dates``.
+
+    ``received_by`` keeps only filings received on or before that day (used to compare a newer
+    mart with the frozen one).
+    """
     if horizon not in (1, 2):
         raise ValueError("horizon must be 1 or 2")
     ds = _norm_dates(decision_dates)
@@ -108,7 +123,7 @@ def load_label_rows(
     hi = _midx(ds[-1]) + 12 * horizon
     if grant.phase is Phase.DEV:
         hi = min(hi, _midx(seal.DEV_LABEL_END_MAX))
-    return _read_r2(paths, tuple(metrics), lo, hi)
+    return _read_r2(paths, tuple(metrics), lo, hi, received_by)
 
 
 # ---------------------------------------------------------------------------
