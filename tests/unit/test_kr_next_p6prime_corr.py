@@ -16,6 +16,7 @@ import pandas as pd
 import polars as pl
 import pytest
 
+from modeler.models._03_kr_next import dataset as ds
 from modeler.models._03_kr_next import evaluate as ev
 from modeler.models._04_kr_next_p6prime_corr import baskets, exclusions, inputs, manifest, run
 from modeler.models._04_kr_next_p6prime_corr import evaluate as cev
@@ -317,6 +318,47 @@ def test_kis_missing_day_skips_condition_and_borrows_nothing() -> None:
     assert exclusions.kis_exclusions(None, ["000010"]) == ({"000010": []}, True)
 
 
+def kis_days(counts: dict[date, int]) -> pl.DataFrame:
+    return kis_rows([(d, f"{i:05d}0", "N", "00", "55", "t") for d, n in counts.items() for i in range(n)])
+
+
+def test_supplement1_partial_day_counts_as_missing() -> None:
+    d3, d4, d7, d8, d9 = (date(2026, 12, x) for x in (3, 4, 7, 8, 9))
+    ses = weekdays(date(2026, 12, 31), 60)
+    # the real case: 793 rows on 12-04 against 2,771 on 12-03 (R of the grid date 12-07)
+    st = exclusions.kis_day_state(kis_days({d3: 2771, d4: 793}), d4, ses)
+    assert (st.missing, st.reason, st.n_rows, st.ref_session, st.ref_rows) == (True, "partial_rows", 793, d3, 2771)
+    # 11-06 vs 11-05: equal counts
+    assert not exclusions.kis_day_state(kis_days({d3: 2769, d4: 2769}), d4, ses).missing
+    # exactly 0.97 is enough, one row less is not
+    assert not exclusions.kis_day_state(kis_days({d3: 1000, d4: 970}), d4, ses).missing
+    assert exclusions.kis_day_state(kis_days({d3: 1000, d4: 969}), d4, ses).missing
+    # no rows on the session before R: the nearest earlier session that has rows
+    st = exclusions.kis_day_state(kis_days({d4: 1000, d9: 900}), d9, ses)
+    assert (st.missing, st.ref_session) == (True, d4) and d7 in ses and d8 in ses
+    # a non-session day is never the comparison
+    st = exclusions.kis_day_state(kis_days({d4: 1000, date(2026, 12, 6): 10, d7: 100}), d7, ses)
+    assert (st.missing, st.ref_session) == (True, d4)
+    assert exclusions.kis_day_state(kis_days({d3: 5}), d4, ses).reason == "no_rows"
+    assert exclusions.kis_day_state(None, d4, ses).missing
+    assert not exclusions.kis_day_state(kis_days({d4: 5}), d4, ses).missing  # nothing earlier to compare
+    from modeler.models._03_kr_next import shadow_prepare
+    assert exclusions.KIS_MIN_ROW_RATIO is shadow_prepare.MIN_PRICE_TICKER_RATIO
+
+
+def test_compare_kis_refuses_changed_history() -> None:
+    a, b = date(2026, 11, 11), date(2026, 11, 12)
+    ref = kis_days({a: 3, b: 3})
+    new = kis_days({a: 3, b: 3, date(2026, 11, 13): 2})
+    assert inputs.compare_kis(new.sample(fraction=1.0, shuffle=True, seed=1), ref)["n_rows"] == 6
+    edited = new.with_columns(pl.when((pl.col("snapshot_date") == b) & (pl.col("ticker") == "000010"))
+                              .then(pl.lit("Y")).otherwise(pl.col("mang_issu_cls_code")).alias("mang_issu_cls_code"))
+    with pytest.raises(inputs.InputError, match="2026-11-12"):
+        inputs.compare_kis(edited, ref)
+    with pytest.raises(inputs.InputError, match="changed"):
+        inputs.compare_kis(kis_days({a: 3, b: 2}), ref)
+
+
 # --------------------------------------------------------------------------- baskets
 def ustar_frame(n: int, ledger_ranks: list[int] | None = None, caps: list[float] | None = None) -> pl.DataFrame:
     ranks = ledger_ranks or list(range(1, n + 1))
@@ -380,6 +422,12 @@ def prices(rows: dict[str, dict[date, float]]) -> pl.DataFrame:
 
 
 D0, D1, D2 = date(2026, 11, 9), date(2026, 12, 7), date(2027, 1, 5)
+SESS = weekdays(date(2027, 3, 31), 120)
+NEXT = {d: SESS[SESS.index(d) + 1] for d in (D0, D1, D2)}
+
+
+def points_at(pts, *, data_date=NEXT[D2], **kw):
+    return cev.evaluate_points(pts, sessions=SESS, data_date=data_date, **kw)
 
 
 def eval_world():
@@ -396,7 +444,7 @@ def eval_world():
 
 def test_evaluation_arithmetic_cost_and_c_minus_g() -> None:
     closes, k200, pts = eval_world()
-    rows = cev.evaluate_points(pts, closes=closes, k200=k200)
+    rows = points_at(pts, closes=closes, k200=k200)
     r0, r1 = rows
     assert r0["state"] == r1["state"] == "matured"
     # point 0: first build -> turnover 1.0 -> 65bp
@@ -431,38 +479,82 @@ def test_evaluation_arithmetic_cost_and_c_minus_g() -> None:
 def test_evaluation_pending_missing_point_and_halts() -> None:
     closes, k200, pts = eval_world()
     # D1's next close is not in yet -> pending, but turnover is still recorded
-    rows = cev.evaluate_points(pts, closes=closes.filter(pl.col("trade_date") <= D1), k200=k200)
+    rows = points_at(pts, closes=closes, k200=k200, data_date=NEXT[D1])
     assert [r["state"] for r in rows] == ["matured", "pending"]
     assert rows[1]["b_turnover"] == pytest.approx(0.05) and "b_gross" not in rows[1]
     # a skipped grid point: the previous target stays the holding, drift runs over the longer span
     longer = [pts[1]]
-    rows = cev.evaluate_points(longer, closes=closes, k200=k200)
+    rows = points_at(longer, closes=closes, k200=k200)
     assert rows[0]["b_turnover"] == 1.0  # nothing before it in this run: a first build
     # a name halted at entry has no return; weights are renormalised over the rest
     halted = closes.with_columns(
         pl.when((pl.col("ticker") == "b") & (pl.col("trade_date") == D0)).then(True).otherwise(pl.col("is_halted"))
         .alias("is_halted"))
-    r0 = cev.evaluate_points(pts[:1], closes=halted, k200=k200)[0]
+    r0 = points_at(pts[:1], closes=halted, k200=k200)[0]
     assert r0["b_gross"] == pytest.approx(0.10) and r0["b_excluded_weight"] == pytest.approx(0.5)
     # names the label rule calls untradable at entry (upper-limit lock) are dropped when supplied
-    r0 = cev.evaluate_points(pts[:1], closes=closes, k200=k200, untradable={D0: {"a"}})[0]
+    r0 = points_at(pts[:1], closes=closes, k200=k200, untradable={D0: {"a"}})[0]
     assert r0["b_gross"] == pytest.approx(-0.10)
 
 
 def test_evaluation_ignores_prices_after_data_date() -> None:
     closes, k200, pts = eval_world()
-    base = cev.evaluate_points(pts, closes=closes, k200=k200, data_date=D2)
-    more = closes.vstack(prices({"a": {D2 + timedelta(days=1): 1.0}, "b": {D2 + timedelta(days=1): 1.0}}))
-    assert cev.evaluate_points(pts, closes=more, k200=k200, data_date=D2) == base
+    base = points_at(pts, closes=closes, k200=k200)
+    more = closes.vstack(prices({t: {SESS[SESS.index(D2) + 2]: 1.0} for t in "ab"}))
+    assert points_at(pts, closes=more, k200=k200) == base
 
 
 def test_no_judgement_wording() -> None:
     closes, k200, pts = eval_world()
-    text = json.dumps(cev.summarize(cev.evaluate_points(pts, closes=closes, k200=k200)), ensure_ascii=False)
+    text = json.dumps(cev.summarize(points_at(pts, closes=closes, k200=k200)), ensure_ascii=False)
     assert "효과 없음" not in text and "효과없음" not in text
     assert "추가 선별력을 확인하지 못했다" in cev.NOTE
     for forbidden in ("지금 피쳐로 고를 것이 없다", "지수 보유가 답이다"):
         assert forbidden not in cev.NOTE
+
+
+def test_point_matures_one_session_after_the_next_grid_date() -> None:
+    closes, k200, pts = eval_world()
+    assert [r["state"] for r in points_at(pts, closes=closes, k200=k200, data_date=D1)] == ["pending", "pending"]
+    assert [r["state"] for r in points_at(pts, closes=closes, k200=k200, data_date=NEXT[D1])] == ["matured", "pending"]
+    grid = [D0, D1, D2]
+    assert inputs.matured_dates(SESS, grid, D1) == [] and inputs.matured_dates(SESS, grid, NEXT[D1]) == [D0]
+
+
+def test_point_without_index_goes_missing_and_keeps_the_older_holding() -> None:
+    closes, k200, pts = eval_world()
+    gap = {d: v for d, v in k200.items() if d != D1}  # K200 of D1 never arrives: both points touch it
+    late = SESS[SESS.index(D1) + 20]
+    before = points_at(pts, closes=closes, k200=gap, data_date=SESS[SESS.index(late) - 1])
+    assert [r["state"] for r in before] == ["pending", "pending"]
+    assert [r["state"] for r in points_at(pts, closes=closes, k200=gap, data_date=late)] == ["missing", "pending"]
+    # the target of a missing point is not the holding: the next point is a first build here
+    assert points_at(pts, closes=closes, k200=gap, data_date=late)[1]["b_turnover"] == 1.0
+
+
+def official_from(rows) -> pl.DataFrame:
+    cols = {"grid_date": "D", "g": "g_net", "gross": "g_gross", "bench": "bench", "cost": "g_cost",
+            "turnover": "g_turnover", "excluded_weight": "g_excluded_weight"}
+    return pl.DataFrame([{**{k: r[v] for k, v in cols.items()}, "status": "matured", "revision": 1}
+                         for r in rows if r["state"] == "matured"])
+
+
+def test_reconcile_g_accepts_equal_and_refuses_any_difference() -> None:
+    closes, k200, pts = eval_world()
+    rows = points_at(pts, closes=closes, k200=k200)
+    off = official_from(rows)
+    assert cev.reconcile_g(rows, off) == {"n_points": 2, "max_abs_diff": 0.0, "tolerance": 1e-12}
+    # the latest revision counts
+    wrong = off.with_columns(pl.col("g") + 0.01)
+    assert cev.reconcile_g(rows, pl.concat([wrong, off.with_columns(pl.lit(2).cast(pl.Int64).alias("revision"))]))
+    for col in ("g", "gross", "bench", "cost", "turnover", "excluded_weight"):
+        with pytest.raises(cev.ReconcileError, match="official"):
+            cev.reconcile_g(rows, off.with_columns(pl.col(col) + 1e-6))
+    with pytest.raises(cev.ReconcileError, match="matured points differ"):
+        cev.reconcile_g(rows, off.head(1))
+    # an entry rule left out here (upper-limit lock) shows up as a difference
+    with pytest.raises(cev.ReconcileError):
+        cev.reconcile_g(points_at(pts, closes=closes, k200=k200, untradable={D0: {"b"}}), off)
 
 
 # --------------------------------------------------------------------------- U* end to end (no lookahead)
@@ -492,13 +584,13 @@ def judge_inputs():
     status = {"000080": ("Y", "00", "55"), "000110": ("N", "02", "55"), "000120": ("N", "01", "55"),
               "000130": ("N", "00", "58"), "000140": ("N", "00", None)}
     kis = kis_rows([(R, t, *status.get(t, ("N", "00", "55")), "t1") for t in TESTED if t != "000100"]
-                   + [(R - timedelta(days=1), "000010", "Y", "03", "58", "t0")])
+                   + [(R - timedelta(days=1), t, "Y", "03", "58", "t0") for t in TESTED if t != "000100"])
     return d, pred, ohlcv, mcap, fin, kis
 
 
 def run_judge(d, pred, ohlcv, mcap, fin, kis, filings=EMPTY_FILINGS):
     return exclusions.judge_universe(pred, d=d, r=R, ohlcv=ohlcv, mcap=mcap, filings=filings,
-                                     master=master(TESTED), fin=fin, kis=kis)
+                                     master=master(TESTED), fin=fin, kis=kis, sessions=weekdays(d, 300))
 
 
 def test_judge_universe_flags_counts_and_ustar() -> None:
@@ -543,6 +635,11 @@ def test_judge_universe_kis_day_missing_skips_five() -> None:
     assert uj.kis_missing is True and uj.counts["c5_status"] == 0
     assert "000080" in uj.ustar["ticker"].to_list()  # not excluded: nothing was borrowed from other days
     assert uj.frame.filter(pl.col("ticker") == "000010")["c5_status"].item() is False  # R-1 row unused
+    # supplement 1: some rows on R, but far fewer than on the session before -> the same treatment
+    partial = kis.filter((pl.col("snapshot_date") != R) | pl.col("ticker").is_in(["000010", "000080"]))
+    pj = run_judge(d, pred, ohlcv, mcap, fin, partial)
+    assert pj.kis_missing is True and pj.kis_day.reason == "partial_rows" and pj.kis_day.n_rows == 2
+    assert pj.frame.to_dicts() == uj.frame.to_dicts()  # not one ticker is judged on the partial day
 
 
 # --------------------------------------------------------------------------- orchestration
@@ -591,9 +688,11 @@ def test_compute_block1_end_to_end_and_ledger_reader(tmp_path: Path) -> None:
     closes_rows = {t: {d0: 100.0, d1: 100.0 * (1 + 0.01 * (i % 4)), d2: 100.0 * (1 + 0.02 * (i % 4))}
                    for i, t in enumerate(tickers)}
     closes = prices(closes_rows)
+    data_date = all_days[i0 + 41]
     k200 = {d0: 100.0, d1: 101.0, d2: 102.01}
     res = run.compute_block1(lps, screen_inputs={"ohlcv": ohlcv, "mcap": mcap, "filings": EMPTY_FILINGS, "master": ms},
-                             fin=mart, kis=kis, sessions=sessions, closes=closes, k200=k200)
+                             fin=mart, kis=kis, sessions=sessions, closes=closes, k200=k200,
+                             data_date=data_date)
     assert [i["n_ustar"] for i in res.point_info] == [11, 11]
     assert res.point_info[0]["c4_profitability"] == 1 and res.point_info[0]["R"] == r0
     t0 = res.targets[d0]
@@ -617,16 +716,20 @@ def test_compute_block1_end_to_end_and_ledger_reader(tmp_path: Path) -> None:
 def test_loaders_on_synthetic_files(tmp_path: Path) -> None:
     import gzip
 
-    o = tmp_path / "ohlcv.parquet"
-    pl.DataFrame({"trade_date": [D0, D0, D1], "ticker": ["a", "a", "a"], "market": ["KOSPI", "KOSDAQ", "KOSPI"],
-                  "open": [1.0, 1.0, 0.0], "high": [1.0, 1.0, 0.0], "low": [1.0, 1.0, 0.0],
-                  "close": [100.0, 999.0, 110.0], "volume": [1, 1, 0]}).write_parquet(o)
-    cl = inputs.load_closes(str(o), ["a"], D0, D1)
+    con = duckdb.connect()
+    con.register("o", pl.DataFrame({
+        "trade_date": [D0, D0, D1], "ticker": ["a", "a", "a"], "market": ["KOSPI", "KOSDAQ", "KOSPI"],
+        "open": [1.0, 1.0, 0.0], "high": [1.0, 1.0, 0.0], "low": [1.0, 1.0, 0.0],
+        "close": [100.0, 999.0, 110.0], "volume": [1, 1, 0]}).to_arrow())
+    con.register("ix", pl.DataFrame({"bas_dd": [D0, D1, D1], "idx_nm": ["코스피 200", "코스피 200", "코스피"],
+                                     "close_idx": [100.0, 101.0, 5.0]}).to_arrow())
+    con.execute("CREATE VIEW daily_ohlcv AS SELECT * FROM o")
+    con.execute("CREATE VIEW krx_index_daily AS SELECT * FROM ix")
+    views = ds.KrNextViews()
+    cl = inputs.load_closes(con, views, ["a"], D0, D1)
     assert cl.sort("trade_date").select("close", "is_halted").rows() == [(999.0, False), (110.0, True)]  # duplicate date: ORDER BY market, as forward
-    ix = tmp_path / "index.parquet"
-    pl.DataFrame({"bas_dd": [D0, D1, D1], "idx_nm": ["코스피 200", "코스피 200", "코스피"],
-                  "close_idx": [100.0, 101.0, 5.0]}).write_parquet(ix)
-    assert inputs.load_k200(str(ix), [D0, D1]) == {D0: 100.0, D1: 101.0}
+    assert inputs.load_k200(con, views, [D0, D1]) == {D0: 100.0, D1: 101.0}
+    assert inputs.lake_sessions(con, views) == [D0, D1]
     csv = tmp_path / "kis.csv.gz"
     header = ",".join(exclusions.KIS_COLUMNS)
     row = f"{R.isoformat()},000010,KOSPI,N,N,00,N,N,N,,2026-11-12T20:00,kis,run1"
@@ -636,3 +739,21 @@ def test_loaders_on_synthetic_files(tmp_path: Path) -> None:
     assert k["snapshot_date"].to_list() == [R] and k["ticker"].to_list() == ["000010"]  # leading zeros kept
     out, missing = exclusions.kis_exclusions(exclusions.read_kis_day(k, R), ["000010"])
     assert out == {"000010": ["kis_halt_unknown"]} and missing is False  # empty status = NULL
+
+
+def test_cli_refuses_before_reading_prices(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    def call(**over) -> tuple[int, str]:
+        args = {"out-root": tmp_path / "ledger", "bundle": tmp_path / "bundle", "freeze-info": tmp_path / "f.json",
+                "lake": tmp_path / "none.duckdb", "official-points": tmp_path / "points.parquet",
+                "raw-root": tmp_path, "p6prime-views": tmp_path, "kis-csv": tmp_path / "k.csv",
+                "kis-reference": tmp_path / "k0.csv", "out-dir": tmp_path / "out"} | over
+        rc = run.main([x for k, v in args.items() for x in (f"--{k}", str(v))])
+        return rc, capsys.readouterr().err
+
+    rc, err = call()
+    assert rc == 1 and "run the P6′ check first" in err  # never before the official evaluation
+    used = tmp_path / "used"
+    used.mkdir()
+    (used / "x").write_text("1")
+    rc, err = call(**{"out-dir": used})
+    assert rc == 1 and "written once" in err and not (tmp_path / "out").exists()

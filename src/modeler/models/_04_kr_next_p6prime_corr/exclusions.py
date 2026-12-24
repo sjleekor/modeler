@@ -24,6 +24,7 @@ from unittest import mock
 
 import polars as pl
 
+from modeler.models._03_kr_next.shadow_prepare import MIN_PRICE_TICKER_RATIO
 from modeler.serving import screen
 
 # ---------------------------------------------------------------- ①②③
@@ -40,6 +41,7 @@ FIN_REASONS = ("fin_missing", "profit_missing", "equity_missing", "loss_and_equi
 KIS_MANAGED = "Y"
 KIS_HALT_CODE = "58"
 KIS_WARN_CODES = ("02", "03")  # 투자주의 "01" is not excluded
+KIS_MIN_ROW_RATIO = MIN_PRICE_TICKER_RATIO  # 0.97, supplement 1 (2026-12-20): the frozen value itself
 KIS_REASONS = ("kis_managed", "kis_halt58", "kis_warn", "kis_no_row", "kis_halt_unknown")
 
 ALL_REASONS = (*KIND_REASONS, *RISK_REASONS, *SIZE_REASONS, *FIN_REASONS, *KIS_REASONS)
@@ -243,6 +245,41 @@ def kis_exclusions(kis_day: pl.DataFrame | None, tickers: Iterable[str]) -> tupl
     return out, False
 
 
+@dataclass(frozen=True)
+class KisDay:
+    """Whether the KIS rows of R can be used (correction block 1, supplement 1)."""
+
+    missing: bool  # True -> ⑤ is skipped at this point
+    reason: str  # "" | "no_rows" | "partial_rows"
+    n_rows: int  # rows of R
+    ref_session: date | None  # nearest session before R that has rows
+    ref_rows: int | None
+
+    @property
+    def ratio(self) -> float | None:
+        return self.n_rows / self.ref_rows if self.ref_rows else None
+
+
+def kis_day_state(kis: pl.DataFrame | None, r: date, sessions: Sequence[date]) -> KisDay:
+    """Supplement 1: a day with fewer than 0.97x the rows of the session before it counts as missing.
+
+    The comparison is the session before R; when that one has no rows, the nearest earlier session
+    that has rows. Rows on days that are not sessions are never compared. With no earlier day to
+    compare, a day that has rows is used as it is (cannot be judged partial).
+    """
+    if kis is None:
+        return KisDay(True, "no_rows", 0, None, None)
+    counts = dict(kis.group_by("snapshot_date").len().iter_rows())
+    n = int(counts.get(r, 0))
+    ref = max((s for s in sessions if s < r and counts.get(s, 0) > 0), default=None)
+    ref_rows = int(counts[ref]) if ref is not None else None
+    if n == 0:
+        return KisDay(True, "no_rows", 0, ref, ref_rows)
+    if ref_rows is not None and n / ref_rows < KIS_MIN_ROW_RATIO:
+        return KisDay(True, "partial_rows", n, ref, ref_rows)
+    return KisDay(False, "", n, ref, ref_rows)
+
+
 def read_kis_day(kis: pl.DataFrame, r: date) -> pl.DataFrame:
     """Rows of ``snapshot_date == R`` only (no other day is ever consulted)."""
     return kis.filter(pl.col("snapshot_date") == r)
@@ -258,6 +295,7 @@ class UniverseJudgement:
     frame: pl.DataFrame  # ticker, market, rank, reasons (list), c1..c5 (bool), in_ustar
     counts: dict[str, int] = field(default_factory=dict)
     kis_missing: bool = False
+    kis_day: KisDay | None = None
     name_missing: list[str] = field(default_factory=list)
     screen_dates: dict[str, Any] = field(default_factory=dict)
 
@@ -269,17 +307,20 @@ class UniverseJudgement:
 def judge_universe(
     pred: pl.DataFrame, *, d: date, r: date, ohlcv: pl.DataFrame, mcap: pl.DataFrame,
     filings: pl.DataFrame, master: pl.DataFrame, fin: pl.DataFrame, kis: pl.DataFrame | None,
+    sessions: Sequence[date],
 ) -> UniverseJudgement:
     """U* of grid date ``d`` = the ledger candidates (``pred``) with none of ①-⑤ hit at ``r``.
 
     ``pred`` is the ledger's ``predictions.parquet`` (``ticker, market, rank`` at least). ``kis`` is
-    the whole KIS export; only ``snapshot_date == r`` is read.
+    the whole KIS export; statuses are read from ``snapshot_date == r`` only, and the row counts of
+    earlier ``sessions`` decide whether that day is complete (:func:`kis_day_state`).
     """
     cand = pred.select("ticker", "market", "rank").sort("rank")
     tickers = cand["ticker"].to_list()
     scr = screen_at_r(cand, r=r, ohlcv=ohlcv, mcap=mcap, filings=filings, master=master)
     fin_j = profitability(fin, tickers, r)
-    kis_day = None if kis is None else read_kis_day(kis, r)
+    state = kis_day_state(kis, r, sessions)
+    kis_day = None if kis is None or state.missing else read_kis_day(kis, r)
     kis_r, kis_missing = kis_exclusions(kis_day, tickers)
     rows = []
     for t, mk, rank in cand.iter_rows():
@@ -296,7 +337,7 @@ def judge_universe(
         counts[g] = int(frame[g].sum())
     for reason in ALL_REASONS:
         counts[f"reason_{reason}"] = sum(1 for rs in frame["reasons"].to_list() if reason in rs)
-    return UniverseJudgement(d=d, r=r, frame=frame, counts=counts, kis_missing=kis_missing,
+    return UniverseJudgement(d=d, r=r, frame=frame, counts=counts, kis_missing=kis_missing, kis_day=state,
                              name_missing=scr.name_missing, screen_dates=scr.dates)
 
 

@@ -3,8 +3,12 @@
 :func:`compute_block1` takes in-memory frames (the tests feed it synthetic ones). :func:`main`
 loads real inputs from paths given on the command line and writes ``block1_points.parquet``,
 ``block1_exclusions.parquet``, ``block1_summary.json`` and ``manifest.json`` into ``--out-dir``
-(outside the modeler tree, e.g. under ``stock_data``). It is run once at the first P6′ check, not
-before; the module is never run on real data during development.
+(outside the modeler tree, e.g. under ``stock_data``; an existing non-empty folder is refused).
+
+It runs after the official P6′ evaluation and only then: ``--official-points`` is required, the G
+basket is recomputed from the same DuckDB lake and must equal the official points, otherwise
+nothing is written. Prices, K200, sessions and the entry rule all come from that lake with the
+forward job's own functions. The real ledger is never used before the first P6′ check.
 """
 
 from __future__ import annotations
@@ -18,9 +22,15 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
+import duckdb
 import polars as pl
 
+from modeler.models._03_kr_next import dataset as ds
 from modeler.models._03_kr_next import evaluate as ev
+from modeler.models._03_kr_next import forward as fw
+from modeler.models._03_kr_next import shadow as sh
+from modeler.models._04_kr_next_p6prime import inputs as p6p_inputs
+from modeler.models._04_kr_next_p6prime import tags
 from modeler.models._04_kr_next_p6prime_corr import baskets, exclusions, inputs, manifest
 from modeler.models._04_kr_next_p6prime_corr import evaluate as cev
 
@@ -53,7 +63,8 @@ def compute_block1(
             raise inputs.InputError(f"D={lp.d} is not on the grid of D0={pts[0].d}")
         uj = exclusions.judge_universe(
             lp.predictions, d=lp.d, r=lp.r, ohlcv=screen_inputs["ohlcv"], mcap=screen_inputs["mcap"],
-            filings=screen_inputs["filings"], master=screen_inputs["master"], fin=fin, kis=kis)
+            filings=screen_inputs["filings"], master=screen_inputs["master"], fin=fin, kis=kis,
+            sessions=sessions)
         ustar = uj.ustar.join(lp.predictions.select("ticker", "mcap_krx"), on="ticker", how="left")
         tg = baskets.build_all(prev_c, ustar)
         prev_c = tg["c"]  # the previous valid grid point's (c) target; a missing point keeps the older one
@@ -63,10 +74,14 @@ def compute_block1(
         excl_frames.append(uj.frame.with_columns(
             pl.lit(lp.d).alias("D"), pl.lit(lp.r).alias("R"),
             pl.col("reasons").list.join(",").alias("reasons")))
+        assert uj.kis_day is not None
         info.append({"D": lp.d, "R": lp.r, **uj.counts, "kis_missing": uj.kis_missing,
-                     "n_name_missing": len(uj.name_missing),
+                     "kis_missing_reason": uj.kis_day.reason, "kis_rows": uj.kis_day.n_rows,
+                     "kis_ref_session": uj.kis_day.ref_session, "kis_ref_rows": uj.kis_day.ref_rows,
+                     "name_missing": uj.name_missing,
                      "size_market_cap_date": uj.screen_dates.get("size_market_cap_date")})
-    rows = cev.evaluate_points(point_inputs, closes=closes, k200=k200, untradable=untradable,
+    rows = cev.evaluate_points(point_inputs, closes=closes, k200=k200, sessions=sessions,
+                               untradable=untradable,
                                data_date=data_date)
     return Block1Result(rows=rows, exclusions=pl.concat(excl_frames), point_info=info,
                         targets=targets, summary=cev.summarize(rows))
@@ -82,32 +97,102 @@ def _write(result: Block1Result, out_dir: Path, mf: dict[str, Any]) -> None:
     (out_dir / "manifest.json").write_text(json.dumps(mf, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
+def _snapshot(path: str | Path) -> tuple[str, str]:
+    p = Path(path)
+    return p.parent.name, p.name
+
+
+def check_free(out_dir: str | Path) -> Path:
+    out = Path(out_dir)
+    if out.exists() and (not out.is_dir() or any(out.iterdir())):
+        raise inputs.InputError(f"{out} is not empty: this calculation is written once")
+    return out
+
+
+def run_block1(a: argparse.Namespace) -> dict[str, Any]:
+    """Load, guard, compute, reconcile with the official G points, then write. Returns the summary."""
+    out_dir = check_free(a.out_dir)
+    # --- guards that need no price
+    if not Path(a.official_points).is_file():
+        raise inputs.InputError(f"no official points at {a.official_points}: run the P6′ check first")
+    ledger = a.ledger or Path(a.out_root) / "ledger.jsonl"
+    bundle_manifest = fw.read_bundle_manifest(a.bundle, a.freeze_info)
+    with tags.p6_forward_with_p6prime_tag():
+        fw.require_forward_only(sh.read_ledger(ledger), bundle_manifest, a.out_root)
+    view_manifest = p6p_inputs.load_p6prime_manifest(a.p6prime_views)  # refuses the P6 view folder
+    snapshot = _snapshot(a.raw_root)
+    if (view_manifest["raw_snapshot"], view_manifest["raw_source"]) != snapshot:
+        raise inputs.InputError(f"P6′ views are of {view_manifest['raw_snapshot']}/"
+                                f"{view_manifest['raw_source']}, raw root is {'/'.join(snapshot)}")
+    kis = inputs.load_kis(a.kis_csv)
+    kis_check = inputs.compare_kis(kis, inputs.load_kis(a.kis_reference))
+
+    views = ds.KrNextViews()
+    con = duckdb.connect(str(a.lake), read_only=True)
+    try:
+        sessions = inputs.lake_sessions(con, views)
+        data_date = fw.lake_last_date(con, views)
+        lps = [p for p in inputs.read_ledger_points(a.out_root, ledger, sessions) if p.d <= data_date]
+        if not lps:
+            raise inputs.InputError("no grid records")
+        grid = [d for d in ev.grid_dates(sessions, lps[0].d) if d <= data_date]
+        tickers = sorted({t for lp in lps for t in lp.predictions["ticker"].to_list()}
+                         | {t for lp in lps for t in lp.g_target})
+        closes = inputs.load_closes(con, views, tickers, lps[0].d, data_date)
+        k200 = inputs.load_k200(con, views, grid)
+        done = set(inputs.matured_dates(sessions, grid, data_date))
+        untradable = inputs.load_untradable(con, views, {p.d: p.r for p in lps if p.d in done})
+    finally:
+        con.close()
+
+    raw = {t: str(Path(a.raw_root) / t / "**" / "*.parquet")
+           for t in ("daily_ohlcv", "daily_market_cap", "dart_filing_receipt_raw", "stock_master")}
+    scr = inputs.load_screen_inputs(
+        ohlcv=raw["daily_ohlcv"], mcap=raw["daily_market_cap"], filings=raw["dart_filing_receipt_raw"],
+        master=raw["stock_master"], first_r=lps[0].r, last_r=lps[-1].r)
+    fin_path = Path(a.p6prime_views) / f"{p6p_inputs.FIN_FILE}.parquet"
+    result = compute_block1(
+        lps, screen_inputs=scr, fin=inputs.load_fin(str(fin_path)), kis=kis, sessions=sessions,
+        closes=closes, k200=k200, untradable=untradable, data_date=data_date)
+    reconciled = cev.reconcile_g(result.rows, fw.read_points(Path(a.official_points)))
+
+    mf = manifest.build_manifest(
+        inputs={"ledger": ledger, "lake": a.lake, "official_points": a.official_points,
+                "bundle_manifest": Path(a.bundle) / "manifest.json", "freeze_info": a.freeze_info,
+                "fin_mart": fin_path, "kis_csv": a.kis_csv, "kis_reference": a.kis_reference,
+                **{f"raw_{t}": Path(a.raw_root) / t for t in raw}},
+        points=result.point_info)
+    mf |= {"data_date": data_date.isoformat(), "g_reconciled": reconciled,
+           "kis_reference_check": {k: str(v) if isinstance(v, date) else v for k, v in kis_check.items()},
+           "n_untradable": {d.isoformat(): len(x) for d, x in sorted(untradable.items())}}
+    _write(result, out_dir, mf)
+    return {"summary": result.summary, "g_reconciled": reconciled, "points": [
+        {k: p[k] for k in ("D", "R", "n_candidates", *exclusions.GROUPS, "n_ustar", "kis_missing",
+                           "kis_missing_reason", "kis_rows", "kis_ref_rows")}
+        for p in result.point_info]}
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     p = argparse.ArgumentParser(prog="p6prime_corr_block1", description=__doc__.split("\n")[0])
-    for name in ("out-root", "ledger", "sessions", "raw-ohlcv", "raw-mcap", "raw-filings", "raw-master",
-                 "fin-mart", "kis-csv", "index-daily", "out-dir"):
-        p.add_argument(f"--{name}", required=True, type=str)
-    p.add_argument("--no-verify", action="store_true", help="skip the ledger hash-chain check")
+    for name, text in {
+        "out-root": "P6′ shadow records folder", "bundle": "P6′ bundle folder",
+        "freeze-info": "P6′ freeze_info.json", "lake": "the DuckDB file the P6′ check used",
+        "official-points": "points.parquet of that check", "raw-root": ".../snapshot_date=<d>/source=<s>",
+        "p6prime-views": "P6′ view folder built from the same snapshot",
+        "kis-csv": "KIS status export", "kis-reference": "the 2026-11-12 KIS export",
+        "out-dir": "new output folder",
+    }.items():
+        p.add_argument(f"--{name}", required=True, help=text)
+    p.add_argument("--ledger", default=None, help="default: <out-root>/ledger.jsonl")
     a = p.parse_args(argv)
-    sessions = inputs.load_sessions(a.sessions)
-    lps = inputs.read_ledger_points(a.out_root, a.ledger, sessions, verify=not a.no_verify)
-    scr = inputs.load_screen_inputs(ohlcv=a.raw_ohlcv, mcap=a.raw_mcap, filings=a.raw_filings,
-                                    master=a.raw_master, first_r=lps[0].r, last_r=lps[-1].r)
-    grid = ev.grid_dates(sessions, lps[0].d)
-    tickers = sorted({t for lp in lps for t in lp.predictions["ticker"].to_list()}
-                     | {t for lp in lps for t in lp.g_target})
-    closes = inputs.load_closes(a.raw_ohlcv, tickers, lps[0].d, max(grid))
-    k200 = inputs.load_k200(a.index_daily, grid)
-    result = compute_block1(
-        lps, screen_inputs=scr, fin=inputs.load_fin(a.fin_mart), kis=inputs.load_kis(a.kis_csv),
-        sessions=sessions, closes=closes, k200=k200)
-    mf = manifest.build_manifest(
-        inputs={"ledger": a.ledger, "sessions": a.sessions, "raw_ohlcv": a.raw_ohlcv,
-                "raw_mcap": a.raw_mcap, "raw_filings": a.raw_filings, "raw_master": a.raw_master,
-                "fin_mart": a.fin_mart, "kis_csv": a.kis_csv, "index_daily": a.index_daily},
-        points=result.point_info)
-    _write(result, Path(a.out_dir), mf)
-    print(json.dumps(result.summary, ensure_ascii=False, indent=2, default=str))
+    try:
+        res = run_block1(a)
+    except (inputs.InputError, cev.ReconcileError, exclusions.ExclusionError, exclusions.screen.ScreenError,
+            p6p_inputs.InputsRefused, fw.ForwardError, sh.ShadowError, ValueError, OSError,
+            duckdb.Error, pl.exceptions.PolarsError) as exc:
+        print(f"p6prime_corr_block1 failed: {exc}", file=sys.stderr)
+        return 1
+    print(json.dumps(res, ensure_ascii=False, indent=2, default=str))
     return 0
 
 

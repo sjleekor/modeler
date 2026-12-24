@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -11,7 +11,8 @@ from pathlib import Path
 import duckdb
 import polars as pl
 
-from modeler.models._03_kr_next import feature_set as fs
+from modeler.models._03_kr_next import dataset as ds
+from modeler.models._03_kr_next import forward as fw
 from modeler.models._03_kr_next import shadow as p6
 
 LOOKBACK_DAYS = 450  # calendar days before the first R: 252 sessions + slack for the screen window
@@ -21,11 +22,11 @@ class InputError(RuntimeError):
     """An input does not have the shape the block needs."""
 
 
-def load_sessions(path: str | Path) -> list[date]:
-    """KOSPI sessions from a JSON list or a calendar manifest with a ``sessions`` key."""
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
-    items = data["sessions"] if isinstance(data, dict) else data
-    return sorted({date.fromisoformat(str(x)) for x in items})
+def lake_sessions(con: duckdb.DuckDBPyConnection, views: ds.KrNextViews) -> list[date]:
+    """KOSPI sessions of the evaluator's lake (the forward CLI's default calendar)."""
+    return [r[0] for r in con.execute(
+        f"SELECT DISTINCT trade_date FROM {views.daily_ohlcv} WHERE market = 'KOSPI' ORDER BY 1"
+    ).fetchall()]
 
 
 # --------------------------------------------------------------------------- ledger
@@ -112,35 +113,63 @@ def load_kis(path: str | Path) -> pl.DataFrame:
     return df.with_columns(pl.col("snapshot_date").str.to_date("%Y-%m-%d"))
 
 
+def compare_kis(new: pl.DataFrame, reference: pl.DataFrame) -> dict[str, object]:
+    """Refuse unless ``new`` still holds the reference export unchanged (both from :func:`load_kis`).
+
+    The KIS job upserts when a day is collected again, so past rows can change on the server. Rows
+    of ``new`` up to the reference's last day are compared with it, row by row, on every column.
+    """
+    if new.columns != reference.columns:
+        raise InputError(f"KIS export columns differ: {new.columns} vs {reference.columns}")
+    last = reference["snapshot_date"].max()
+    key = ["snapshot_date", "ticker"]
+    a = new.filter(pl.col("snapshot_date") <= last).sort(key)
+    b = reference.sort(key)
+    if not a.equals(b, null_equal=True):
+        days = sorted({str(x) for x in pl.concat(
+            [a.join(b, on=b.columns, how="anti", nulls_equal=True)["snapshot_date"],
+             b.join(a, on=b.columns, how="anti", nulls_equal=True)["snapshot_date"]]).to_list()})
+        raise InputError(f"KIS rows up to {last} changed since the reference export "
+                         f"({a.height} vs {b.height} rows; days {days[:5]})")
+    return {"last_day": last, "n_rows": b.height, "equal": True}
+
+
+# --------------------------------------------------------------------------- the evaluator's lake
 def load_closes(
-    ohlcv: str, tickers: Sequence[str], start: date, end: date
+    con: duckdb.DuckDBPyConnection, views: ds.KrNextViews, tickers: Sequence[str],
+    start: date, end: date,
 ) -> pl.DataFrame:
-    """``trade_date, ticker, close, is_halted`` in ``[start, end]`` — the forward job's definition
-    (halted = open = high = low = 0; one row per date and ticker, ordered by market)."""
-    con = duckdb.connect()
-    return con.execute(
-        """
-        SELECT trade_date, ticker, CAST(close AS DOUBLE) AS close,
-               (open = 0 AND high = 0 AND low = 0) AS is_halted
-        FROM read_parquet(?)
-        WHERE trade_date BETWEEN ? AND ? AND list_contains(?, ticker)
-        QUALIFY ROW_NUMBER() OVER (PARTITION BY trade_date, ticker ORDER BY market) = 1
-        """,
-        [ohlcv, start, end, list(tickers)],
-    ).pl()
+    """``trade_date, ticker, close, is_halted`` in ``[start, end]`` — the forward job's own query."""
+    return fw._closes(con, views, start, end, tickers)
 
 
-def load_k200(index_daily: str, dates: Sequence[date]) -> dict[date, float]:
-    """KOSPI 200 close on the given dates (two rows on a date is an error, as in the forward job)."""
-    name = fs.FIXED_BENCHMARK[1]
-    rows = duckdb.connect().execute(
-        "SELECT bas_dd, CAST(close_idx AS DOUBLE) FROM read_parquet(?) "
-        "WHERE idx_nm = ? AND list_contains(?, bas_dd) AND close_idx IS NOT NULL",
-        [index_daily, name, list(dates)],
-    ).fetchall()
-    out: dict[date, float] = {}
-    for d, c in rows:
-        if d in out:
-            raise InputError(f"{name} has two rows on {d}: the benchmark is ambiguous")
-        out[d] = c
+def load_k200(
+    con: duckdb.DuckDBPyConnection, views: ds.KrNextViews, dates: Sequence[date]
+) -> dict[date, float]:
+    """KOSPI 200 close on the given dates — the forward job's own query (two rows = an error)."""
+    return fw._k200(con, views, dates)
+
+
+def load_untradable(
+    con: duckdb.DuckDBPyConnection, views: ds.KrNextViews, r_of: Mapping[date, date],
+) -> dict[date, set[str]]:
+    """``D -> tickers`` whose c1 label kind at R is ``untradable`` (halt, no row or upper-limit lock
+    at the D close), from the frozen label function. ``r_of`` = ``D -> R`` of the matured points.
+    Only the kind column is kept."""
+    kinds = fw.compute_labels(con, views, sorted(set(r_of.values()))).select(
+        "trade_date", "ticker", fw.KIND).filter(pl.col(fw.KIND) == "untradable")
+    by_r: dict[date, set[str]] = {}
+    for r, t in kinds.select("trade_date", "ticker").iter_rows():
+        by_r.setdefault(r, set()).add(t)
+    return {d: by_r.get(r, set()) for d, r in r_of.items()}
+
+
+def matured_dates(sessions: Sequence[date], grid: Iterable[date], data_date: date) -> list[date]:
+    """Grid dates that are matured as of ``data_date``: one session after the next grid date."""
+    ordered = list(grid)
+    out = []
+    for d, nxt in zip(ordered, ordered[1:], strict=False):
+        m = fw.maturity(sessions, nxt)
+        if m is not None and m <= data_date:
+            out.append(d)
     return out

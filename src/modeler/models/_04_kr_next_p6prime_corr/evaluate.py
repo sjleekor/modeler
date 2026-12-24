@@ -8,8 +8,13 @@ leaves the previous target as the holding and the drift runs over the longer spa
 
 Entry rule: names whose entry close is halted / missing have no return (``holding_returns``) and are
 excluded with weights renormalised. The forward job additionally drops names whose c1 label kind is
-``untradable`` (upper-limit lock at the D close); that set comes from labels, which this module
-does not read — pass it as ``untradable[D]`` to apply the same rule (default: none).
+``untradable`` (upper-limit lock at the D close); that set is passed as ``untradable[D]``
+(:func:`inputs.load_untradable` takes it from the frozen label function).
+
+Point states follow the forward job too: a point is ``matured`` one session after ``next_d`` (the
+index arrives a session late), and a point whose K200 close is still missing 20 sessions after
+``next_d`` is ``missing`` and leaves the previous target as the holding. :func:`reconcile_g`
+compares the G columns with the official ``points.parquet`` and refuses any difference.
 
 Wording: the values are records and make no judgement sentence. ``NOTE`` holds the only allowed one.
 """
@@ -25,6 +30,7 @@ from typing import Any
 import polars as pl
 
 from modeler.models._03_kr_next import evaluate as ev
+from modeler.models._03_kr_next import forward as fw
 
 BASKET_NAMES = ("b", "bprime", "c", "g")  # g = the P6′ judgement basket (ledger basket.parquet)
 NOTE = (
@@ -46,14 +52,15 @@ def _sub(a: float | None, b: float | None) -> float | None:
 
 def evaluate_points(
     points: Sequence[PointInput], *, closes: pl.DataFrame, k200: Mapping[date, float],
+    sessions: Sequence[date],
     untradable: Mapping[date, set[str]] | None = None, cost_rt: float = ev.COST_ROUND_TRIP,
     data_date: date | None = None,
 ) -> list[dict[str, Any]]:
-    """One row per grid point (``state`` = ``matured`` | ``pending``), points sorted by ``d``.
+    """One row per grid point (``state`` = ``matured`` | ``pending`` | ``missing``), sorted by ``d``.
 
     ``closes``: ``trade_date, ticker, close, is_halted`` (one vintage). ``data_date`` defaults to the
-    last close date; a point whose D is after it is dropped, and a point is ``matured`` only when
-    both D and ``next_d`` have a K200 close and ``next_d <= data_date``.
+    last close date; a point whose D is after it is dropped. ``matured`` = the session after
+    ``next_d`` is on or before ``data_date`` and both dates have a K200 close (forward job rule).
     """
     untradable = untradable or {}
     if data_date is None:
@@ -65,6 +72,13 @@ def evaluate_points(
         if p.d > data_date:
             break
         row: dict[str, Any] = {"D": p.d, "next_D": p.next_d, "note": NOTE}
+        has_index = p.next_d is not None and p.d in k200 and p.next_d in k200
+        matured_at = fw.maturity(sessions, p.next_d) if p.next_d is not None else None
+        deadline = (fw.maturity(sessions, p.next_d, fw.BENCH_MISSING_SESSIONS)
+                    if p.next_d is not None else None)
+        if deadline is not None and deadline <= data_date and not has_index:
+            rows.append({**row, "state": "missing"})  # the older target stays the holding
+            continue
         turn: dict[str, float] = {}
         for name, target in p.targets.items():
             target = dict(target)
@@ -77,8 +91,7 @@ def evaluate_points(
             prev[name] = (p.d, target)
             row[f"{name}_turnover"] = turn[name]
             row[f"{name}_n"] = len(target)
-        ready = (p.next_d is not None and p.next_d <= data_date
-                 and p.d in k200 and p.next_d in k200)
+        ready = has_index and matured_at is not None and matured_at <= data_date
         row["state"] = "matured" if ready else "pending"
         if ready:
             assert p.next_d is not None
@@ -116,6 +129,43 @@ def _derived(row: Mapping[str, Any], p: PointInput) -> dict[str, Any]:
     tc, tg = set(p.targets.get("c", ())), set(p.targets.get("g", ()))
     out["n_overlap_c_g"] = len(tc & tg)
     return out
+
+
+class ReconcileError(RuntimeError):
+    """The G recomputed here differs from the official forward points."""
+
+
+#: block column -> official ``points.parquet`` column (the judgement basket G)
+G_COLUMNS = {"g_gross": "gross", "bench": "bench", "g_cost": "cost", "g_turnover": "turnover",
+             "g_net": "g", "g_excluded_weight": "excluded_weight"}
+
+
+def reconcile_g(
+    rows: Sequence[Mapping[str, Any]], official: pl.DataFrame, tol: float = 1e-12
+) -> dict[str, Any]:
+    """Refuse unless G recomputed here equals the official points on every matured grid date.
+
+    ``official`` = the forward job's ``points.parquet`` (:func:`forward.read_points`); the latest
+    revision per grid date counts. The two sets of matured dates must be equal and each value of
+    :data:`G_COLUMNS` within ``tol``. This pins closes, K200, the entry rule and the drift to the
+    judgement's, so (b), (b′) and (c) are measured with the same ruler.
+    """
+    last = (official.sort("grid_date", "revision")
+            .unique(subset=["grid_date"], keep="last", maintain_order=True)
+            .filter(pl.col("status") == "matured"))
+    want = {r["grid_date"]: r for r in last.iter_rows(named=True)}
+    got = {r["D"]: r for r in rows if r["state"] == "matured"}
+    if set(want) != set(got):
+        raise ReconcileError(f"matured points differ: official {sorted(map(str, want))}, "
+                             f"here {sorted(map(str, got))}")
+    worst = 0.0
+    for d in sorted(got):
+        for mine, theirs in G_COLUMNS.items():
+            a, b = got[d][mine], want[d][theirs]
+            if a is None or b is None or math.isnan(a) or math.isnan(b) or abs(a - b) > tol:
+                raise ReconcileError(f"D={d}: {mine}={a} but official {theirs}={b}")
+            worst = max(worst, abs(a - b))
+    return {"n_points": len(got), "max_abs_diff": worst, "tolerance": tol}
 
 
 REPORTED = ("c_minus_b_gross", "c_minus_b_cost", "c_minus_b_net", "b_minus_bench_gross", "b_cost",
