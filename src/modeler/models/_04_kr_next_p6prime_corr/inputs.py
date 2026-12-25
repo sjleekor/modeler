@@ -14,7 +14,9 @@ import polars as pl
 from modeler.models._03_kr_next import dataset as ds
 from modeler.models._03_kr_next import forward as fw
 from modeler.models._03_kr_next import shadow as p6
+from modeler.models._04_kr_next_p6prime_corr.manifest import sha256_file
 
+FIN_VIEW = "fin_quarterly_metric_vintage_dlr"  # the P6′ panel's financial view (holds the v4p mart)
 LOOKBACK_DAYS = 450  # calendar days before the first R: 252 sessions + slack for the screen window
 
 
@@ -37,6 +39,7 @@ class LedgerPoint:
     predictions: pl.DataFrame  # ticker, market, rank, score, mcap_krx, tv20, ...
     g_target: dict[str, float]  # ledger basket.parquet (the P6′ judgement basket G)
     line: Mapping[str, object]
+    fin_sha256: str | None = None  # the financial mart D's record was scored from (``record.json``)
 
 
 def read_ledger_points(
@@ -73,7 +76,50 @@ def read_ledger_points(
         pred = pl.read_parquet(base / p6.FILE_PREDICTIONS)
         basket = pl.read_parquet(base / p6.FILE_BASKET)
         g = dict(zip(basket["ticker"].to_list(), basket["target_weight"].to_list(), strict=True))
-        out.append(LedgerPoint(d=d, r=r, predictions=pred, g_target=g, line=line))
+        view = ((rec.get("panel_manifest") or {}).get("derived_views") or {}).get(FIN_VIEW) or {}
+        out.append(LedgerPoint(d=d, r=r, predictions=pred, g_target=g, line=line,
+                               fin_sha256=view.get("sha256")))
+    return out
+
+
+# --------------------------------------------------------------------------- financial mart per point
+@dataclass(frozen=True)
+class FinSource:
+    path: Path
+    sha256: str
+    rebuilt: bool  # True: not the mart D's record used, but one rebuilt from the check's snapshot
+    reason: str  # "" or why the day's own mart could not be used
+
+
+def resolve_fin(
+    points: Sequence[LedgerPoint], daily_dir: str | Path, rebuilt: str | Path | None,
+) -> dict[date, FinSource]:
+    """The financial mart ④ is judged on, per grid point (correction block 2, K3).
+
+    It is the file D's P6′ record was scored from, ``<daily_dir>/D-<D>/<FIN_VIEW>.parquet``, and its
+    sha256 must equal the one in the hash-chained ``record.json``. A mart rebuilt later also holds
+    statements collected after D but available (by filing date) before it, so ``rebuilt`` is only the
+    fallback for a missing or different file, and such a point is marked. Without a fallback the
+    calculation is refused.
+    """
+    out: dict[date, FinSource] = {}
+    rebuilt_sha: str | None = None
+    for p in points:
+        path = Path(daily_dir) / f"D-{p.d.isoformat()}" / f"{FIN_VIEW}.parquet"
+        if p.fin_sha256 is None:
+            reason = "record_without_sha256"
+        elif not path.is_file():
+            reason = "file_missing"
+        elif sha256_file(path) != p.fin_sha256:
+            reason = "sha256_differs"
+        else:
+            out[p.d] = FinSource(path=path, sha256=p.fin_sha256, rebuilt=False, reason="")
+            continue
+        if rebuilt is None:
+            raise InputError(f"D={p.d}: the financial mart of its record is not usable ({reason}: {path}) "
+                             f"and no rebuilt one was given")
+        rebuilt_sha = rebuilt_sha or sha256_file(rebuilt)
+        out[p.d] = FinSource(path=Path(rebuilt), sha256=rebuilt_sha, rebuilt=True, reason=reason)
     return out
 
 

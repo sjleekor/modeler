@@ -1,6 +1,7 @@
 """P6′ correction block 1 (record-only control baskets): synthetic inputs only, no lake, no ledger.
 
-Spec: my/milestones/kr/modeling/plan/20261102_p6prime_prereg/02_bundle_record.md "정정 블록 1".
+Spec: my/milestones/kr/modeling/plan/20261102_p6prime_prereg/02_bundle_record.md "정정 블록 1" and "정정 블록 2" (K3: ④ on the
+financial mart each day's record was scored from).
 Oracle for ④: stock_data/kr/output/direction_review_20261112/measure_04_05.py (rule re-implemented
 in ``oracle_fin`` below on an in-memory mart).
 """
@@ -668,18 +669,22 @@ def test_compute_block1_end_to_end_and_ledger_reader(tmp_path: Path) -> None:
     # --- write a synthetic ledger and read it back (no hash chain here: verify=False)
     ledger = tmp_path / "ledger.jsonl"
     lines = []
+    fin_sha = {d0: "a" * 64, d1: "b" * 64}
     for d, r in ((d0, r0), (d1, r1)):
         base = tmp_path / f"D={d.isoformat()}"
         base.mkdir()
         pred_at(d).write_parquet(base / "predictions.parquet")
         pl.DataFrame({"ticker": tickers[:3], "target_weight": [0.5, 0.3, 0.2]}).write_parquet(base / "basket.parquet")
-        (base / "record.json").write_text(json.dumps({"t": r.isoformat(), "is_grid_date": True}))
+        (base / "record.json").write_text(json.dumps({
+            "t": r.isoformat(), "is_grid_date": True,
+            "panel_manifest": {"derived_views": {inputs.FIN_VIEW: {"sha256": fin_sha[d], "rows": 1}}}}))
         lines.append(json.dumps({"D": d.isoformat(), "valid": True, "dir": base.name, "has_basket": True}))
     lines.append(json.dumps({"D": all_days[i0 + 1].isoformat(), "valid": True, "dir": "x", "has_basket": False}))
     ledger.write_text("\n".join(lines) + "\n")
     lps = inputs.read_ledger_points(tmp_path, ledger, sessions, verify=False)
     assert [lp.d for lp in lps] == [d0, d1] and [lp.r for lp in lps] == [r0, r1]
     assert lps[0].g_target == {tickers[0]: 0.5, tickers[1]: 0.3, tickers[2]: 0.2}
+    assert [lp.fin_sha256 for lp in lps] == [fin_sha[d0], fin_sha[d1]]
     with pytest.raises(inputs.InputError, match="session before D"):
         bad_sessions = [s for s in sessions if s != r0]
         inputs.read_ledger_points(tmp_path, ledger, bad_sessions, verify=False)
@@ -690,9 +695,15 @@ def test_compute_block1_end_to_end_and_ledger_reader(tmp_path: Path) -> None:
     closes = prices(closes_rows)
     data_date = all_days[i0 + 41]
     k200 = {d0: 100.0, d1: 101.0, d2: 102.01}
-    res = run.compute_block1(lps, screen_inputs={"ohlcv": ohlcv, "mcap": mcap, "filings": EMPTY_FILINGS, "master": ms},
-                             fin=mart, kis=kis, sessions=sessions, closes=closes, k200=k200,
-                             data_date=data_date)
+    scr = {"ohlcv": ohlcv, "mcap": mcap, "filings": EMPTY_FILINGS, "master": ms}
+    asked = []
+
+    def compute(fin_for):
+        return run.compute_block1(lps, screen_inputs=scr, fin_for=fin_for, kis=kis, sessions=sessions,
+                                  closes=closes, k200=k200, data_date=data_date)
+
+    res = compute(lambda p: (asked.append(p.d), mart)[1])
+    assert asked == [d0, d1]
     assert [i["n_ustar"] for i in res.point_info] == [11, 11]
     assert res.point_info[0]["c4_profitability"] == 1 and res.point_info[0]["R"] == r0
     t0 = res.targets[d0]
@@ -704,13 +715,58 @@ def test_compute_block1_end_to_end_and_ledger_reader(tmp_path: Path) -> None:
         assert r["identity_residual"] == pytest.approx(0.0, abs=1e-12)
     assert res.exclusions.height == 24 and set(res.exclusions["D"].to_list()) == {d0, d1}
 
+    # K3: a statement filed before R0 but collected only after D0 turns the first ticker into a loss.
+    # Judged on the mart rebuilt later it would leave D0's U*; judged on each day's own mart it does not.
+    late = mart.vstack(fin_rows([(tickers[0], "operating_income", "OFS", 2, -5.0, date(2026, 2, 5))]))
+    per_day = compute(lambda p: {d0: mart, d1: late}[p.d])
+    rebuilt = compute(lambda p: late)
+    assert [i["n_ustar"] for i in per_day.point_info] == [11, 10]
+    assert [i["n_ustar"] for i in rebuilt.point_info] == [10, 10]
+    assert per_day.targets[d0] == res.targets[d0] and tickers[0] not in rebuilt.targets[d0]["c"]
+
     mf = manifest.build_manifest(inputs={"ledger": ledger}, points=res.point_info)
     assert mf["inputs"]["ledger"]["sha256"] == manifest.sha256_file(ledger)
     assert len(mf["code"]["inventory_sha256"]) == 64 and "run.py" in mf["code"]["files"]
     assert mf["points"][0]["D"] == d0.isoformat() and mf["points"][0]["R"] == r0.isoformat()
     run._write(res, tmp_path / "out", mf)
     assert (tmp_path / "out" / "block1_points.parquet").is_file()
+    saved = pl.read_parquet(tmp_path / "out" / "block1_targets.parquet")
+    back: dict = {}
+    for d, name, t, w in saved.iter_rows():
+        back.setdefault(d, {}).setdefault(name, {})[t] = w
+    assert back == res.targets  # the baskets survive exactly (they are the official ones later)
     assert json.loads((tmp_path / "out" / "manifest.json").read_text())["rule"] == manifest.RULE
+
+
+def test_resolve_fin_uses_the_records_own_file_or_a_marked_fallback(tmp_path: Path) -> None:
+    def point(d, sha):
+        return inputs.LedgerPoint(d=d, r=d - timedelta(days=1), predictions=pl.DataFrame(), g_target={},
+                                  line={}, fin_sha256=sha)
+
+    def put(d, body):
+        f = tmp_path / "views" / f"D-{d.isoformat()}" / f"{inputs.FIN_VIEW}.parquet"
+        f.parent.mkdir(parents=True)
+        f.write_bytes(body)
+        return manifest.sha256_file(f)
+
+    good, changed, absent, silent = (date(2026, 11, 9), date(2026, 12, 7), date(2027, 1, 7), date(2027, 2, 4))
+    sha = put(good, b"as recorded")
+    put(changed, b"not as recorded")
+    put(silent, b"record names no hash")
+    pts = [point(good, sha), point(changed, sha), point(absent, sha), point(silent, None)]
+    fallback = tmp_path / "rebuilt.parquet"
+    fallback.write_bytes(b"rebuilt")
+
+    got = inputs.resolve_fin(pts, tmp_path / "views", fallback)
+    assert [(got[p.d].rebuilt, got[p.d].reason) for p in pts] == [
+        (False, ""), (True, "sha256_differs"), (True, "file_missing"), (True, "record_without_sha256")]
+    assert got[good].path.parent.name == "D-2026-11-09" and got[good].sha256 == sha
+    assert got[changed].path == fallback and got[changed].sha256 == manifest.sha256_file(fallback)
+
+    assert not inputs.resolve_fin(pts[:1], tmp_path / "views", None)[good].rebuilt
+    for bad in pts[1:]:
+        with pytest.raises(inputs.InputError, match="no rebuilt one was given"):
+            inputs.resolve_fin([pts[0], bad], tmp_path / "views", None)
 
 
 def test_loaders_on_synthetic_files(tmp_path: Path) -> None:
@@ -745,7 +801,7 @@ def test_cli_refuses_before_reading_prices(tmp_path: Path, capsys: pytest.Captur
     def call(**over) -> tuple[int, str]:
         args = {"out-root": tmp_path / "ledger", "bundle": tmp_path / "bundle", "freeze-info": tmp_path / "f.json",
                 "lake": tmp_path / "none.duckdb", "official-points": tmp_path / "points.parquet",
-                "raw-root": tmp_path, "p6prime-views": tmp_path, "kis-csv": tmp_path / "k.csv",
+                "raw-root": tmp_path, "fin-daily-dir": tmp_path, "kis-csv": tmp_path / "k.csv",
                 "kis-reference": tmp_path / "k0.csv", "out-dir": tmp_path / "out"} | over
         rc = run.main([x for k, v in args.items() for x in (f"--{k}", str(v))])
         return rc, capsys.readouterr().err
@@ -757,3 +813,57 @@ def test_cli_refuses_before_reading_prices(tmp_path: Path, capsys: pytest.Captur
     (used / "x").write_text("1")
     rc, err = call(**{"out-dir": used})
     assert rc == 1 and "written once" in err and not (tmp_path / "out").exists()
+
+
+def test_run_block1_judges_each_point_on_its_own_mart(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Wiring of ``--fin-daily-dir``: loaders and guards are stubbed, no ledger or price is read."""
+    d0, d1 = date(2026, 11, 9), date(2026, 12, 7)
+    pts, body = [], {d0: 1.0, d1: 2.0}
+    for d, v in body.items():
+        f = tmp_path / "views" / f"D-{d.isoformat()}" / f"{inputs.FIN_VIEW}.parquet"
+        f.parent.mkdir(parents=True)
+        fin_rows([("000010", "total_equity", "OFS", 1, v, d)]).write_parquet(f)
+        pts.append(inputs.LedgerPoint(d=d, r=d - timedelta(days=3), predictions=pl.DataFrame({"ticker": ["000010"]}),
+                                      g_target={}, line={}, fin_sha256=manifest.sha256_file(f)))
+    lake, official = tmp_path / "lake.duckdb", tmp_path / "points.parquet"
+    duckdb.connect(str(lake)).close()
+    official.write_bytes(b"")
+    data_date = date(2027, 1, 15)
+    for mod, stubs in {
+        run.fw: {"read_bundle_manifest": {}, "require_forward_only": None, "lake_last_date": data_date,
+                 "read_points": None},
+        run.sh: {"read_ledger": []},
+        run.ev: {"grid_dates": [d0, d1]},
+        run.cev: {"reconcile_g": {"n_points": 2}},
+        run.inputs: {"load_kis": None, "compare_kis": {}, "lake_sessions": [], "read_ledger_points": pts,
+                     "load_closes": None, "load_k200": {}, "matured_dates": [], "load_untradable": {},
+                     "load_screen_inputs": {}},
+    }.items():
+        for name, value in stubs.items():
+            monkeypatch.setattr(mod, name, lambda *a, _v=value, **k: _v)
+    seen = {}
+
+    def fake_compute(lps, *, fin_for, **_kw):
+        seen.update({p.d: fin_for(p)["standalone_value"].item() for p in lps})
+        return run.Block1Result(rows=[{"D": p.d} for p in lps], exclusions=pl.DataFrame({"D": [d0, d1]}),
+                                point_info=[{"D": p.d, "R": p.r} | dict.fromkeys(
+                                    ("n_candidates", *exclusions.GROUPS, "n_ustar", "kis_missing",
+                                     "kis_missing_reason", "kis_rows", "kis_ref_rows")) for p in lps],
+                                targets={d0: {"c": {"000010": 1.0}}}, summary={})
+
+    monkeypatch.setattr(run, "compute_block1", fake_compute)
+
+    def call(out, **over):
+        args = {"out-root": tmp_path, "bundle": tmp_path, "freeze-info": official, "lake": lake,
+                "official-points": official, "raw-root": tmp_path, "fin-daily-dir": tmp_path / "views",
+                "kis-csv": official, "kis-reference": official, "out-dir": tmp_path / out} | over
+        return run.main([x for k, v in args.items() for x in (f"--{k}", str(v))])
+
+    assert call("ok") == 0 and seen == body
+    mf = json.loads((tmp_path / "ok" / "manifest.json").read_text())
+    assert [(p["fin_rebuilt"], p["fin_sha256"]) for p in mf["points"]] == [(False, p.fin_sha256) for p in pts]
+    assert mf["inputs"]["fin_mart_2026-12-07"]["sha256"] == pts[1].fin_sha256
+    assert (tmp_path / "ok" / "block1_targets.parquet").is_file()
+    # one day's file missing and no fallback: refused, nothing written
+    (tmp_path / "views" / "D-2026-12-07" / f"{inputs.FIN_VIEW}.parquet").unlink()
+    assert call("no") == 1 and not (tmp_path / "no").exists()
